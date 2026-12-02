@@ -27,6 +27,7 @@ pub mod lod;
 pub mod children;
 pub mod frame;
 pub mod memtrim;
+pub mod interest;
 // Internal imports
 mod handlers;
 use handlers::*;
@@ -420,6 +421,81 @@ impl GenericPropsPlugin {
         Ok(())
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+
+        // What one Godot server needs near what it simulates (crate::interest): ds_game_server
+        // emits `genericprops:interest_query` (ds_common::events::InterestQuery) and awaits
+        // `gameserver:interest_items {request_id, items}`.
+        {
+            let props = Arc::clone(&self.props);
+            let definitions = Arc::clone(&self.definitions);
+            let gorc_instances = context.events().get_gorc_instances().unwrap();
+            let tasks_interest = tasks.clone();
+            let interest_events = Arc::clone(&events);
+            events.on_plugin("genericprops", "interest_query", move |event: serde_json::Value| {
+                let query: ds_common::events::InterestQuery = match serde_json::from_value(event) {
+                    Ok(query) => query,
+                    Err(e) => {
+                        error!("plugin genericprops (interest_query): unreadable query: {}", e);
+                        return Ok(());
+                    }
+                };
+                let props = Arc::clone(&props);
+                let definitions = Arc::clone(&definitions);
+                let gorc_instances = Arc::clone(&gorc_instances);
+                let events = Arc::clone(&interest_events);
+                tasks_interest.spawn(async move {
+                    let started = std::time::Instant::now();
+                    let items = interest::answer(&query, &props, &gorc_instances, &definitions).await;
+                    info!("plugin genericprops (interest_query): {} point(s), {} uuid(s), {} held: {} item(s) in {:?}",
+                        query.points.len(), query.uuids.len(), query.exclude.len(), items.len(), started.elapsed());
+                    let answer = ds_common::events::InterestItems { request_id: query.request_id, items };
+                    if let Err(e) = events.emit_plugin("gameserver", "interest_items", &answer).await {
+                        error!("plugin genericprops (interest_query): failed to emit interest_items: {}", e);
+                    }
+                });
+                Ok(())
+            }).await
+            .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+        }
+
+        // A Godot server creating an object under a STABLE uuid (a mining zone of a chunk, a
+        // field's rocks, a building's fixtures...) while it does not hold everything around: one
+        // that already exists must not be created again — the persistence service would replace
+        // its row (a mined zone back to `generated: false`, an approved discovery name wiped). So
+        // a create the server sends `if_absent` comes here first: a new object goes the plain way
+        // (`create_object_from_gameserver`, persisted), an existing one is left untouched and its
+        // current state is sent to the creator instead (`update_prop` to that server only).
+        {
+            let props = Arc::clone(&self.props);
+            let gorc_instances = context.events().get_gorc_instances().unwrap();
+            let tasks_absent = tasks.clone();
+            let absent_events = Arc::clone(&events);
+            events.on_plugin("genericprops", "create_object_if_absent", move |event: serde_json::Value| {
+                let uuid = event["object_uuid"].as_str().unwrap_or_default().to_string();
+                let source = event["_source_server"].as_str().unwrap_or_default().to_string();
+                let exists = props.contains_key(&uuid);
+                let gorc_instances = Arc::clone(&gorc_instances);
+                let events = Arc::clone(&absent_events);
+                tasks_absent.spawn(async move {
+                    if !exists {
+                        if let Err(e) = events.emit_plugin("genericprops", "create_object_from_gameserver", &event).await {
+                            error!("plugin genericprops (create_object_if_absent): failed to create {}: {}", uuid, e);
+                        }
+                        return;
+                    }
+                    let Some(item) = world::full_item(&gorc_instances, &uuid).await else { return };
+                    info!("plugin genericprops (create_object_if_absent): {} {} exists, its state goes back to {}",
+                        item.object_type, uuid, source);
+                    let mut update = serde_json::to_value(&item).unwrap_or_default();
+                    update["_only_server"] = serde_json::Value::String(source);
+                    if let Err(e) = events.emit_plugin("gameserverplugin", "update_prop", &update).await {
+                        error!("plugin genericprops (create_object_if_absent): failed to send {} back: {}", uuid, e);
+                    }
+                });
+                Ok(())
+            }).await
+            .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+        }
 
         let props = Arc::clone(&self.props);
         let gorc_instances = context.events().get_gorc_instances().unwrap();

@@ -1,4 +1,5 @@
 mod autoscale;
+mod interest;
 mod k8s;
 mod mesh;
 mod ownership;

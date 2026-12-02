@@ -49,6 +49,52 @@ pub struct ObjectsSnapshot {
     pub items: HashMap<String, SnapshotItem>,
 }
 
+/// `genericprops:interest_query`: what one Godot server needs that it does not hold yet.
+///
+/// A Godot server announcing `interest` in its serverinfo is no longer sent every object of
+/// its zones: only those near what it simulates (its players, its NPCs, the bodies still
+/// moving), the `points` it publishes (`props/interest`). Each object counts within its
+/// type's existence distance (zone-6 channel) × 1.2 of a point, as Godot streams them. What
+/// is sent is whole subtrees: a root on its planet (a building, a vehicle, a rock) with
+/// everything parented under it. `uuids` asks for given objects instead (with their roots'
+/// subtrees), wherever they are in the zones: a teleporter's destination.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InterestQuery {
+    pub request_id: String,
+    /// Where the server needs the surroundings of.
+    #[serde(default)]
+    pub points: Vec<InterestPoint>,
+    /// Objects asked for by uuid.
+    #[serde(default)]
+    pub uuids: Vec<String>,
+    /// The server's zones: nothing outside them is sent.
+    #[serde(default)]
+    pub zones: Vec<crate::zone::Zone>,
+    /// What the server already holds: never sent again.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+/// One point of an `InterestQuery`: planet-local on `planet` (the frame Godot simulates
+/// it in, and the one Horizon places that planet's objects in), universe coordinates when
+/// `planet` is empty (open space).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct InterestPoint {
+    #[serde(default)]
+    pub planet: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// `gameserver:interest_items`: genericprops' answer to an `InterestQuery`, every root
+/// followed by its descendants, parents before their children.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterestItems {
+    pub request_id: String,
+    pub items: Vec<SnapshotItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DSErrorMessage {
     pub player_id: String,

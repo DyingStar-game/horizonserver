@@ -58,6 +58,11 @@ pub fn forget(uuid: &str) {
     children().remove(uuid);
 }
 
+/// The parent `child` is recorded under, if any.
+pub fn parent(child: &str) -> Option<String> {
+    parent_of().get(child).map(|p| p.clone())
+}
+
 /// Direct children of `parent`.
 pub fn children_of(parent: &str) -> Vec<String> {
     children()

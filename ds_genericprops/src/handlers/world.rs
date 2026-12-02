@@ -323,7 +323,21 @@ pub async fn snapshot(
     uuids: Vec<String>,
     scope: Option<&SnapshotScope>,
 ) -> HashMap<String, SnapshotItem> {
-    let mut items = HashMap::new();
+    snapshot_ordered(gorc, uuids, scope)
+        .await
+        .into_iter()
+        .map(|item| (item.object_uuid.clone(), item))
+        .collect()
+}
+
+/// `snapshot` in the order of `uuids`: a receiver creating parents before their children
+/// (crate::interest sends roots, then their descendants).
+pub async fn snapshot_ordered(
+    gorc: &Arc<GorcInstanceManager>,
+    uuids: Vec<String>,
+    scope: Option<&SnapshotScope>,
+) -> Vec<SnapshotItem> {
+    let mut items = Vec::new();
     let mut chains = ChainCache::default();
     for uuid in uuids {
         let Ok(gorc_id) = GorcObjectId::from_str(&uuid) else { continue };
@@ -347,7 +361,7 @@ pub async fn snapshot(
             .await
             .flatten();
         if let Some(item) = item {
-            items.insert(uuid, item);
+            items.push(item);
         }
     }
     items

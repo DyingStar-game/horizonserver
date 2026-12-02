@@ -65,6 +65,14 @@ enum GameServerMessage {
     // Unified property replication for any object (player or prop): the game
     // server now sends a single "props/update_object" event for both.
     ObjectUpdate(serde_json::Value),
+    /// `props/create_if_absent`: a create under a stable uuid that must not replace an
+    /// existing object (genericprops `create_object_if_absent`).
+    PropCreateIfAbsent(serde_json::Value),
+    /// `props/released`: what the server let go of (crate::interest). In the processor
+    /// queue, after the updates it sent before letting go.
+    Released(Vec<String>),
+    /// `props/interest` / `props/fetch` (crate::interest).
+    Interest(crate::interest::Request),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -113,6 +121,8 @@ pub struct Server {
     /// Grows when the processor cannot keep up, e.g. the burst a Godot server
     /// flushes after a long frame.
     pub pending: Arc<AtomicUsize>,
+    /// Its requests of objects near what it simulates (crate::interest).
+    pub interest: crate::interest::SharedState,
 }
 
 /// Wall-clock time in unix milliseconds.
@@ -220,6 +230,7 @@ impl Server {
             player_parents: Arc::new(Mutex::new(HashMap::new())),
             prewarm_sent: Arc::new(Mutex::new(HashMap::new())),
             last_info: Arc::new(Mutex::new(None)),
+            interest: Arc::new(Mutex::new(crate::interest::InterestState::default())),
         }
     }
 
@@ -255,6 +266,12 @@ impl Server {
     /// objects asleep and wakes them with `activate_object`.
     pub fn dormant_spawn(&self) -> bool {
         self.last_info.lock().unwrap().as_ref().map_or(false, |(info, _)| info.dormant_spawn)
+    }
+
+    /// Sent only what lies near what it simulates (crate::interest): it announced it, and
+    /// `server_interest` is on. Otherwise it gets its whole zones.
+    pub fn interest_mode(&self) -> bool {
+        crate::interest::enabled() && self.last_info.lock().unwrap().as_ref().map_or(false, |(info, _)| info.interest)
     }
 
     /// Connects the websocket. Writes INTO the shared Arcs so the handler closures
@@ -486,8 +503,11 @@ impl Server {
                     return Ok(());
                 }
                 // A prop a Godot server created itself, sent on to its zone's owner: the
-                // creator already has it.
+                // creator already has it, and holds it (it lets it go with `props/released`).
                 if event["_except_server"].as_str() == Some(server.uuid.as_str()) {
+                    if !world_object {
+                        server.managed_objects.lock().unwrap().insert(object_uuid);
+                    }
                     return Ok(());
                 }
                 debug!("🔧 DsGameServerPlugin: Adding prop with event: {:?}", event);
@@ -538,7 +558,22 @@ impl Server {
                 }
                 debug!("🔧 DsGameServerPlugin: Updating prop with event: {:?}", event);
 
-                if !world_object {
+                // For one server only: the state of an object it created `if_absent` while
+                // it already existed (genericprops create_object_if_absent).
+                let only = event["_only_server"].as_str();
+                if only.is_some_and(|only| only != server.uuid) {
+                    return Ok(());
+                }
+                // Not counted as held for that: it may have a subtree the server lacks, which the
+                // next interest query sends with it (a held root's subtree is never sent).
+                if only.is_some() || world_object {
+                } else if server.interest_mode() {
+                    // It holds only part of its zones: what it does not hold, it gets whole when
+                    // it needs it.
+                    if !server.managed_objects.lock().unwrap().contains(&object_uuid) {
+                        return Ok(());
+                    }
+                } else {
                     let in_zones = ObjectWorld::from_object_data(&event["object_data"])
                         .map_or(false, |world| zones_contain(&server.zones.read().unwrap(), &world));
                     let managed = server.managed_objects.lock().unwrap().contains(&object_uuid);
@@ -553,6 +588,9 @@ impl Server {
 
                 let mut wire = event.clone();
                 ObjectWorld::strip_internal_keys(&mut wire["object_data"]);
+                if let Some(wire) = wire.as_object_mut() {
+                    wire.remove("_only_server");
+                }
                 let websocket_sender = Arc::clone(&server.websocket_sender);
                 rt.spawn(async move {
                     let _ = update_prop::handle_update_prop(wire, websocket_sender).await;
@@ -936,6 +974,15 @@ impl Server {
             }).await?;
         }
 
+        // --- gameserver:interest_items: genericprops' answer to an interest query.
+        events
+            .on_plugin("gameserver", "interest_items", move |answer: ds_common::events::InterestItems| {
+                crate::interest::deliver(answer);
+                Ok(())
+            })
+            .await
+            .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+
         Ok(())
     }
 
@@ -996,7 +1043,31 @@ impl Server {
                         error!("Failed to emit plugin event to propsplugin: {}", e);
                     }
                 }
+                GameServerMessage::PropCreateIfAbsent(prop_data) => {
+                    // Held once genericprops created it (spawn_object, `_except_server`); an
+                    // existing one comes back whole with the next interest query.
+                    if let Err(e) = events_processor.emit_plugin("genericprops", "create_object_if_absent", &json!({
+                        "object_type": prop_data["type"],
+                        "object_uuid": prop_data["uuid"],
+                        "object_data": prop_data,
+                        "_source_server": self.uuid,
+                    })).await {
+                        error!("Failed to emit create_object_if_absent: {}", e);
+                    }
+                }
+                GameServerMessage::Released(uuids) => crate::interest::released(self, &uuids),
+                GameServerMessage::Interest(request) => {
+                    if self.interest_mode() {
+                        crate::interest::submit(self, &events_processor, request);
+                    } else {
+                        crate::interest::answer_zones(self, &request);
+                    }
+                }
                 GameServerMessage::PropCreate(prop_data) => {
+                    // It created it: it holds it.
+                    if let Some(uuid) = prop_data["uuid"].as_str() {
+                        self.managed_objects.lock().unwrap().insert(uuid.to_string());
+                    }
                     // `_source_server`: genericprops sends the prop on to the server owning
                     // its zone when that is not us (a village's habs spawn here but each has
                     // its own coordinates).
@@ -1104,6 +1175,7 @@ impl Server {
             scenes_number_actives: prop_data["scenes_number_actives"].as_u64().map(|v| v as u32).unwrap_or_default(),
             server_name: self.server_name.clone(),
             dormant_spawn: prop_data["dormant_spawn"].as_bool().unwrap_or(false),
+            interest: prop_data["interest"].as_bool().unwrap_or(false),
         };
         *self.last_info.lock().unwrap() = Some((data.clone(), Instant::now()));
         // try_send: never block the reader; a dropped sample is replaced next second.
@@ -1138,7 +1210,28 @@ impl Server {
                     }
                 }
             }
-            ("props", "position") | ("props", "create_object") | ("props", "delete_object") | ("props", "update_object") => {
+            ("props", "interest") | ("props", "fetch") => {
+                let request = if event == "interest" {
+                    crate::interest::parse_near(&value["data"])
+                } else {
+                    crate::interest::parse_fetch(&value["data"])
+                };
+                match request {
+                    Some(request) => {
+                        if !self.enqueue(tx, GameServerMessage::Interest(request)) {
+                            error!("Failed to send props/{} to processor of {}", event, self.server_name);
+                        }
+                    }
+                    None => error!("props/{} from {} unreadable: {}", event, self.server_name, value["data"]),
+                }
+            }
+            ("props", "released") => {
+                let uuids: Vec<String> = serde_json::from_value(value["data"].clone()).unwrap_or_default();
+                if !uuids.is_empty() && !self.enqueue(tx, GameServerMessage::Released(uuids)) {
+                    error!("Failed to send props/released to processor of {}", self.server_name);
+                }
+            }
+            ("props", "position") | ("props", "create_object") | ("props", "create_if_absent") | ("props", "delete_object") | ("props", "update_object") => {
                 let Some(items) = value["data"].as_array() else {
                     error!("props/{} without data array", event);
                     return;
@@ -1151,6 +1244,7 @@ impl Server {
                     let msg = match event {
                         "position" => GameServerMessage::PropPosition(item.clone()),
                         "create_object" => GameServerMessage::PropCreate(item.clone()),
+                        "create_if_absent" => GameServerMessage::PropCreateIfAbsent(item.clone()),
                         "delete_object" => GameServerMessage::PropDelete(item.clone()),
                         _ => GameServerMessage::ObjectUpdate(item.clone()),
                     };

@@ -50,6 +50,9 @@ pub struct ServerInfo {
     /// The server creates hand-over objects asleep (`dormant`) and wakes them with
     /// `activate_object` (see `hand_over_many`).
     pub dormant_spawn: bool,
+    /// The server publishes its points of interest and is sent only what lies near them
+    /// (crate::interest), when `server_interest` is on here too.
+    pub interest: bool,
 }
 
 pub type SnapshotItems = HashMap<String, SnapshotItem>;

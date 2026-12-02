@@ -116,6 +116,55 @@ fn untrack(item: &SnapshotItem, server: &Server) {
     }
 }
 
+/// Sends one object the server needs near what it simulates (crate::interest) as an
+/// `initial_object`, and tracks it as held.
+pub fn send_held(item: &SnapshotItem, server: &Server) -> Result<(), EventError> {
+    let message = wire_message("initial_object", item, &spawn_properties(item), false)?;
+    send_ws_text(&server.websocket_sender, "initial_object", message)?;
+    track(item, server);
+    Ok(())
+}
+
+/// What a whole-zone load still sends to a server under interest management (see
+/// crate::interest): its players with what they stand in or ride, whole — the topmost
+/// object under their world (a hab, a truck) and everything under it, as an interest query
+/// sends a root. A held root is never sent again, so its subtree must come with it. The
+/// rest comes near the points the server then publishes. None when the server takes its
+/// whole zones.
+fn interest_keep(items: &HashMap<String, SnapshotItem>, server: &Server) -> Option<HashSet<String>> {
+    server.interest_mode().then(|| players_and_carriers(items))
+}
+
+/// The players of `items` and the whole subtree of the topmost object each stands in.
+fn players_and_carriers(items: &HashMap<String, SnapshotItem>) -> HashSet<String> {
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for item in items.values() {
+        if let Some(parent) = item.parent_id.as_deref().filter(|p| !p.is_empty()) {
+            children.entry(parent).or_default().push(item.object_uuid.as_str());
+        }
+    }
+    let mut keep = HashSet::new();
+    for player in items.values().filter(|i| i.object_type == "player") {
+        // Up to the last object below the world.
+        let mut top = player.object_uuid.as_str();
+        for _ in 0..8 {
+            let Some(parent) = items.get(top).and_then(|i| i.parent_id.as_deref()).filter(|p| !p.is_empty()) else { break };
+            match items.get(parent) {
+                Some(item) if !is_world_object(&item.object_type) => top = parent,
+                _ => break,
+            }
+        }
+        // Then all of it.
+        let mut stack = vec![top];
+        while let Some(uuid) = stack.pop() {
+            if keep.insert(uuid.to_string()) {
+                stack.extend(children.get(uuid).into_iter().flatten().copied());
+            }
+        }
+    }
+    keep
+}
+
 /// Sends the world objects and the items inside `zones` to the server as
 /// `initial_object` (those items become managed); items outside `zones` are not sent
 /// at all. Ends with `initial_object_end`.
@@ -130,9 +179,10 @@ pub fn handle_initial_object(
     zones: &[Zone],
 ) -> Result<(), EventError> {
     info!("[initial_object] sending {} items, zones=[{}]", items.len(), zones_label(zones));
+    let keep = interest_keep(items, server);
     let (mut sent, mut skipped) = (0usize, 0usize);
     for item in items.values() {
-        if send_initial(item, server, zones)? { sent += 1 } else { skipped += 1 }
+        if send_initial(item, server, zones, keep.as_ref())? { sent += 1 } else { skipped += 1 }
     }
     end_initial(server, sent, skipped)
 }
@@ -157,9 +207,10 @@ pub async fn handle_initial_object_paced(
         "[initial_object] sending {} items, zones=[{}], {} every {:?}",
         items.len(), zones_label(zones), pace.batch, pace.pause
     );
+    let keep = interest_keep(items, server);
     let (mut sent, mut skipped) = (0usize, 0usize);
     for item in items.values() {
-        if send_initial(item, server, zones)? {
+        if send_initial(item, server, zones, keep.as_ref())? {
             sent += 1;
             if sent % pace.batch.max(1) == 0 {
                 tokio::time::sleep(pace.pause).await;
@@ -172,12 +223,16 @@ pub async fn handle_initial_object_paced(
 }
 
 /// Sends one object of an initial load (world objects always, the rest when inside
-/// `zones`) and tracks it as managed. False when it is outside the zones.
-fn send_initial(item: &SnapshotItem, server: &Server, zones: &[Zone]) -> Result<bool, EventError> {
+/// `zones` and, under interest management, in `keep`) and tracks it as managed. False when
+/// it is not sent.
+fn send_initial(item: &SnapshotItem, server: &Server, zones: &[Zone], keep: Option<&HashSet<String>>) -> Result<bool, EventError> {
     let world_object = is_world_object(&item.object_type);
     if !world_object && !is_member(item, zones) {
         debug!("[initial_object] item {} ({}) is outside the zones, not sent", item.object_uuid, item.object_type);
         return Ok(false);
+    }
+    if !world_object && keep.is_some_and(|keep| !keep.contains(&item.object_uuid)) {
+        return Ok(false); // comes when the server needs it (crate::interest)
     }
     let message = wire_message("initial_object", item, &spawn_properties(item), false)?;
     send_ws_text(&server.websocket_sender, "initial_object", message)?;
@@ -195,7 +250,7 @@ fn end_initial(server: &Server, sent: usize, skipped: usize) -> Result<(), Event
         "data": {},
     }))?;
     info!(
-        "[initial_object] done: sent={} outside the zones (not sent)={} players managed now: {:?}",
+        "[initial_object] done: sent={} not sent (outside the zones, or left to interest)={} players managed now: {:?}",
         sent, skipped, server.managed_players.lock().unwrap()
     );
     Ok(())
@@ -309,9 +364,14 @@ pub fn handle_freeze_object(
             2
         }
     };
+    // A server under interest management holds only part of its zones: a freeze for a uuid
+    // it does not hold would wait in its pending queue for good.
+    let interest = server.interest_mode();
+    let held: HashSet<String> = if interest { server.managed_objects.lock().unwrap().clone() } else { HashSet::new() };
     let mut ordered: Vec<&SnapshotItem> = items
         .values()
         .filter(|item| !is_world_object(&item.object_type) && !is_member(item, zones))
+        .filter(|item| !interest || item.object_type == "player" || held.contains(&item.object_uuid))
         .collect();
     ordered.sort_by_key(|item| rank(item));
 
@@ -433,6 +493,29 @@ mod tests {
         assert!(!awake.contains("dormant"), "{}", awake);
         let asleep: Value = serde_json::from_str(&wire_message("initial_object", &item, &item.object_data, true).unwrap()).unwrap();
         assert_eq!(asleep["data"]["dormant"], true);
+    }
+
+    #[test]
+    fn under_interest_a_zone_load_keeps_the_players_and_what_carries_them() {
+        let item = |ty: &str, uuid: &str, parent: &str| {
+            let (_, item) = both_forms(ty, uuid, json!({"parent_id": parent}));
+            (uuid.to_string(), item)
+        };
+        let items: HashMap<String, SnapshotItem> = [
+            item("planet", "planet", ""),
+            item("spawnbuilding", "hab", "planet"),
+            item("player", "sleeper", "hab"),
+            item("vehicle", "truck", "planet"),
+            item("vehicle_component", "seat-frame", "truck"),
+            item("player", "driver", "truck"),
+            item("miningrock", "rock", "planet"),
+        ]
+        .into_iter()
+        .collect();
+        let keep = players_and_carriers(&items);
+        let mut kept: Vec<&str> = keep.iter().map(String::as_str).collect();
+        kept.sort();
+        assert_eq!(kept, vec!["driver", "hab", "seat-frame", "sleeper", "truck"], "the truck whole; not the planet (a world) nor the rock");
     }
 
     #[test]

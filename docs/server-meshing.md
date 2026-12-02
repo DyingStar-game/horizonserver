@@ -112,6 +112,26 @@ Horizon forwards it to the players of that server as an `update_property` of
 `data.universe.{players_number, godotservers_number}` (schema
 `horizon-to-client/serverinfo.update_property.schema.json`).
 
+## Interest management: what a Godot server holds (`ds_game_server/src/interest.rs`)
+
+With `server_interest = true` (`[ds_game_server]`) and a Godot server announcing
+`"interest": true` in its serverinfo, the server is no longer sent every object of its
+zones, only those near what it simulates. The zones still say who simulates what; the
+interest says what a server holds of them (`managed_objects`).
+
+| Direction | Message | Data |
+|---|---|---|
+| Godot → Horizon | `props/interest` | `{seq, points: [{planet, x, y, z}]}`: its players, NPCs, players asleep for a hand-over and rolling vehicles; planet-local (`planet` = its uuid), universe coordinates when `planet` is empty. Sent when one moved 25 m or the set changed, at most once a second. |
+| Horizon → Godot | `server/initial_object` …, then `server/interest_ready` | `{seq, sent, mode}`: every root within 1.2 × its type's zone-6 distance of a point that the server does not hold, with its whole subtree, parents first (genericprops `interest_query`, `ds_genericprops/src/interest.rs`). `mode` is `"near"`; `"zones"` when this Horizon sends whole zones (then nothing else changes). |
+| Godot → Horizon | `props/released` | `[uuid, …]`: sleeping roots and their subtrees the server let go of after `release_delay_s` far from every point (1.5 ×), their last state sent first. Removed from `managed_objects`; sent again when a point comes near. |
+| Godot → Horizon | `props/fetch` / Horizon → Godot `server/fetch_done` | `{request_id, uuids}`: given objects (with their root's subtree) wherever they are in the zones — a teleporter's destination. |
+| Godot → Horizon | `props/create_if_absent` | A create under a stable uuid: genericprops `create_object_if_absent` creates it only if it does not exist (the persistence service would replace the row), and otherwise sends its state to the creator alone (`update_prop` with `_only_server`). |
+
+Under interest management, a whole-zone load (start, split, merge, adopt) sends only the
+world objects, the players and the whole subtree of what they stand in or ride; a freeze
+goes only to what the server holds; `update_prop` reaches only the servers holding the
+object. Cost of a query (`interest_cost`, release build): ~45 ms over 50 000 objects.
+
 ## Horizon → genericprops `servers_load`
 
 Every 5 s (with the `[mesh] state` log line) ds_game_server publishes the load of
@@ -234,6 +254,7 @@ split_warmup_max_secs = 30     # give up waiting for readiness after this
 split_ready_tps = 58           # ready = serverinfo tps >= this and chunks_loading == 0
 placement_capacity = 75        # players a server takes from the placement (default: N of players:N)
 placement_min_tps = 45         # under this tps a server takes no new player
+server_interest = false        # true: servers announcing `interest` get what lies near their players only
 # Pool autoscaling, servers_mode = "production" or GAME_SERVER_AUTOSCALE=1 / dry-run
 autoscale_deployment = "godotserver"
 autoscale_pod_selector = "app.kubernetes.io/name=godotserver"

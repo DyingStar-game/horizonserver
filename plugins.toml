@@ -22,6 +22,12 @@ game_servers_dns = ""
 #  * "production" (multiple servers, will use kubernetes to create and start servers on demand, so ignore game_servers list)
 servers_mode = "single"
 
+# Interest management (docs/server-meshing.md): a Godot server that announces `interest`
+# in its serverinfo is sent only the objects near its players, NPCs and rolling vehicles
+# (1.2 x each type's zone-6 distance), and lets go of what stays far — instead of every
+# object of its zones, kept for its lifetime. Off: whole zones, as before.
+server_interest = false
+
 # Dynamic server meshing (ignored in single mode). A Godot server owns a list of
 # zones (space, or one planet, optionally bounded). When a server saturates, whole
 # zones are handed to an idle server of the pool; a server left with a single zone

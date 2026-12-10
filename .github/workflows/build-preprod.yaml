@@ -72,11 +72,19 @@ jobs:
           username: ${{ secrets.HARBOR_USERNAME }}
           password: ${{ secrets.HARBOR_PASSWORD }}
 
+      # The ISO week is a build arg of the apt layer, which the registry cache would keep forever:
+      # it is rebuilt, with the Ubuntu security updates, at the first build of each week.
+      - name: ISO week of the system layer
+        id: week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push server image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: .docker/Dockerfile.server
+          build-args: |
+            APT_CACHE_WEEK=${{ steps.week.outputs.week }}
           push: true
           tags: ${{ env.SERVER_IMAGE }}:${{ env.IMAGE_TAG }}
           cache-from: type=registry,ref=${{ env.SERVER_IMAGE }}:buildcache-preprod

@@ -30,19 +30,25 @@ RUN scripts/build.sh
 # -------------------------- #
 # ---- Stage 2: Runtime ---- #
 # -------------------------- #
-FROM ubuntu:22.04
+FROM ubuntu:24.04
 
 ARG UID=1000
 ARG GID=1000
+# The registry cache keeps the apt layer below: the workflows pass the ISO week here so the Ubuntu
+# security updates are picked up at least once a week.
+ARG APT_CACHE_WEEK=none
 
-# Install required tools
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    passwd \
-    dnsutils \
+# Ubuntu 24.04 (glibc 2.39), not 22.04 (2.35): the server and the plugins it loads are built on
+# rust:*-bookworm (glibc 2.36) and must not run on an older glibc than they were linked against.
+# No dnsutils: ds_game_server resolves the Godot server pool itself (see entrypoint.sh).
+RUN echo "apt cache week: ${APT_CACHE_WEEK}" \
+    && apt-get update \
+    && apt-get upgrade -y \
     && rm -rf /var/lib/apt/lists/*
 
-# Create a non-privileged user that the app will run under.
-RUN groupadd --gid $GID appgroup \
+# 24.04 ships a default `ubuntu` user with UID/GID 1000: remove it so appuser keeps 1000.
+RUN if id ubuntu >/dev/null 2>&1; then userdel -r ubuntu; fi \
+    && groupadd --gid $GID appgroup \
     && useradd --uid $UID --gid $GID -m appuser
 
 # Create app directory

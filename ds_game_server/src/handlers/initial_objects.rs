@@ -131,18 +131,61 @@ pub fn send_held(item: &SnapshotItem, server: &Server) -> Result<(), EventError>
 /// sends a root. A held root is never sent again, so its subtree must come with it. The
 /// rest comes near the points the server then publishes. None when the server takes its
 /// whole zones.
+///
+/// The villages whose habs were requested and are not spawned yet come too, wherever the
+/// players are: Godot spawns them when it receives them (`_stream_wake_requested_village`),
+/// and nothing else would ever send them. A village requested while no server held it
+/// (M0002, asked for "on no server" as Horizon started) otherwise stayed without habs and
+/// held every new player at the prespawn wait (2026-12-14).
 fn interest_keep(items: &HashMap<String, SnapshotItem>, server: &Server) -> Option<HashSet<String>> {
-    server.interest_mode().then(|| players_and_carriers(items))
+    server.interest_mode().then(|| {
+        let mut keep = players_and_carriers(items);
+        keep.extend(villages_awaiting_spawn(items));
+        keep
+    })
 }
 
-/// The players of `items` and the whole subtree of the topmost object each stands in.
-fn players_and_carriers(items: &HashMap<String, SnapshotItem>) -> HashSet<String> {
+/// Is `item` an object Godot is asked to spawn the contents of (`spawn_requested`) and has
+/// not yet (`is_spawned`)?
+fn awaits_spawn(item: &SnapshotItem) -> bool {
+    let raw = item.object_data.get();
+    if !raw.contains("spawn_requested") {
+        return false; // most objects: no parse
+    }
+    let Ok(data) = serde_json::from_str::<Value>(raw) else { return false };
+    data.get("spawn_requested").and_then(Value::as_bool) == Some(true)
+        && data.get("is_spawned").and_then(Value::as_bool) != Some(true)
+}
+
+/// The objects of `items` awaiting their spawn (`awaits_spawn`), each with its whole subtree.
+fn villages_awaiting_spawn(items: &HashMap<String, SnapshotItem>) -> HashSet<String> {
+    let children = children_of(items);
+    let mut keep = HashSet::new();
+    for item in items.values().filter(|i| awaits_spawn(i)) {
+        let mut stack = vec![item.object_uuid.as_str()];
+        while let Some(uuid) = stack.pop() {
+            if keep.insert(uuid.to_string()) {
+                stack.extend(children.get(uuid).into_iter().flatten().copied());
+            }
+        }
+    }
+    keep
+}
+
+/// Parent uuid -> the uuids of `items` directly under it.
+fn children_of(items: &HashMap<String, SnapshotItem>) -> HashMap<&str, Vec<&str>> {
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     for item in items.values() {
         if let Some(parent) = item.parent_id.as_deref().filter(|p| !p.is_empty()) {
             children.entry(parent).or_default().push(item.object_uuid.as_str());
         }
     }
+    children
+}
+
+/// The players of `items` and the whole subtree of the topmost object each stands in.
+fn players_and_carriers(items: &HashMap<String, SnapshotItem>) -> HashSet<String> {
+    let children = children_of(items);
     let mut keep = HashSet::new();
     for player in items.values().filter(|i| i.object_type == "player") {
         // Up to the last object below the world.
@@ -516,6 +559,27 @@ mod tests {
         let mut kept: Vec<&str> = keep.iter().map(String::as_str).collect();
         kept.sort();
         assert_eq!(kept, vec!["driver", "hab", "seat-frame", "sleeper", "truck"], "the truck whole; not the planet (a world) nor the rock");
+    }
+
+    #[test]
+    fn under_interest_a_zone_load_keeps_the_villages_awaiting_their_habs() {
+        let item = |ty: &str, uuid: &str, data: Value| {
+            let (_, item) = both_forms(ty, uuid, data);
+            (uuid.to_string(), item)
+        };
+        let items: HashMap<String, SnapshotItem> = [
+            item("planet", "planet", json!({"parent_id": ""})),
+            item("poi_village", "asked", json!({"parent_id": "planet", "spawn_requested": true, "is_spawned": false})),
+            item("poi_village", "asked-no-flag", json!({"parent_id": "planet", "spawn_requested": true})),
+            item("poi_village", "done", json!({"parent_id": "planet", "spawn_requested": true, "is_spawned": true})),
+            item("poi_village", "plain", json!({"parent_id": "planet"})),
+            item("lamp", "lamp", json!({"parent_id": "asked"})),
+        ]
+        .into_iter()
+        .collect();
+        let mut kept: Vec<String> = villages_awaiting_spawn(&items).into_iter().collect();
+        kept.sort();
+        assert_eq!(kept, vec!["asked", "asked-no-flag", "lamp"], "requested and not spawned, whole; not the spawned nor the plain ones");
     }
 
     #[test]

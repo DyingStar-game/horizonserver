@@ -145,6 +145,16 @@ fn live_servers() -> &'static RwLock<Vec<Server>> {
 /// The plugin's handlers are registered (by the first server to connect).
 static HANDLERS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
+/// Under interest management, should an update of an object the server does not hold
+/// bring it the object whole? Yes for a request to spawn its contents (`spawn_requested`: a
+/// village's habs, asked for new players) inside its zones: Godot spawns them when the
+/// object arrives (`_stream_wake_requested_village`). Dropped like any other update, the
+/// request never reached a server and the village never got its habs (2026-12-14).
+fn spawn_request_to_fetch(event: &serde_json::Value, zones: &[Zone]) -> bool {
+    event["object_data"]["spawn_requested"].as_bool() == Some(true)
+        && ObjectWorld::from_object_data(&event["object_data"]).map_or(false, |world| zones_contain(zones, &world))
+}
+
 /// Registers `body` once for `plugin:name`, run for each live server in turn.
 async fn on_each_plugin<F>(events: &Arc<EventSystem>, plugin: &str, name: &str, body: F) -> Result<(), PluginError>
 where
@@ -549,6 +559,7 @@ impl Server {
         //     seated player is transferred through player_out_of_zone meanwhile.
         {
             let rt = crate::plugin_rt();
+            let fetch_events = Arc::clone(&events);
             on_each_plugin(&events, "gameserverplugin", "update_prop", move |server: &Server, event: &serde_json::Value| {
                 let object_type = event["object_type"].as_str().unwrap_or_default().to_string();
                 let object_uuid = event["object_uuid"].as_str().unwrap_or_default().to_string();
@@ -571,6 +582,14 @@ impl Server {
                     // It holds only part of its zones: what it does not hold, it gets whole when
                     // it needs it.
                     if !server.managed_objects.lock().unwrap().contains(&object_uuid) {
+                        if spawn_request_to_fetch(event, &server.zones.read().unwrap()) {
+                            info!("🔧 DsGameServerPlugin: {} {} asked to spawn on {}, which does not hold it: sent whole",
+                                object_type, object_uuid, server.server_name);
+                            crate::interest::submit(server, &fetch_events, crate::interest::Request::Fetch {
+                                request_id: format!("spawn-request-{}", object_uuid),
+                                uuids: vec![object_uuid.clone()],
+                            });
+                        }
                         return Ok(());
                     }
                 } else {
@@ -1331,5 +1350,21 @@ mod tests {
         assert_eq!(updates[0].horizon_received_ms, Some(42));
         assert_eq!(updates[1].servergodot_ms, None, "a player who did not ask for the clocks");
         assert_eq!(updates[1].horizon_received_ms, None, "nor gets ours");
+    }
+
+    #[test]
+    fn a_spawn_request_brings_the_object_to_a_server_that_does_not_hold_it() {
+        let in_space = |data: serde_json::Value| {
+            let mut data = data;
+            data[ObjectWorld::KEY] = serde_json::to_value(ObjectWorld::space_at(Point3::new(1.0, 2.0, 3.0))).unwrap();
+            json!({"object_type": "poi_village", "object_uuid": "v", "object_data": data})
+        };
+        let space = vec![Zone::space()];
+        assert!(spawn_request_to_fetch(&in_space(json!({"spawn_requested": true})), &space), "asked, in its zones");
+        assert!(!spawn_request_to_fetch(&in_space(json!({"spawn_requested": false})), &space), "not asked");
+        assert!(!spawn_request_to_fetch(&in_space(json!({"alarm": "off"})), &space), "any other update");
+        assert!(!spawn_request_to_fetch(&in_space(json!({"spawn_requested": true})), &[]), "outside its zones");
+        let no_world = json!({"object_type": "poi_village", "object_uuid": "v", "object_data": {"spawn_requested": true}});
+        assert!(!spawn_request_to_fetch(&no_world, &space), "nowhere known");
     }
 }

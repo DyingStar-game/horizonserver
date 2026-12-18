@@ -1,0 +1,349 @@
+use async_trait::async_trait;
+use chrono::Utc;
+use horizon_event_system::{
+    CompressionType, create_simple_plugin, defObject, EventSystem, PlayerId, LogLevel, PluginError, ReplicationLayer, ReplicationPriority, ServerContext, SimplePlugin, Vec3, PlayerDisconnectedEvent, ClientConnectionRef, GorcObject, GorcEvent, Dest
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use tracing::{error, info};
+pub mod props;
+use crate::props::testplanet::Testplanet;
+use crate::props::player::Player;
+use crate::props::box50cm::Box50cm;
+use crate::props::storagewarehouse::{randomize_storage_warehouse, StorageType, get_item_scene_path};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerSession {
+    pub username: String,
+    pub player_id: PlayerId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewPlayerDataObjectData {
+    pub name: String,
+    pub position: Vec3,
+    pub rotation: Vec3,
+    pub spawn_point: i8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewPlayerData {
+    pub object_type: String,
+    pub object_uuid: PlayerId,
+    pub object_data: NewPlayerDataObjectData,
+}
+
+/// DyingstarProps Plugin
+pub struct DyingstarPropsPlugin {
+    name: String,
+    boxes50cm: Arc<RwLock<HashMap<String, Box50cm>>>,
+    planets: Arc<RwLock<HashMap<String, String>>>,
+    // object_registry: Arc<GorcObjectRegistry>,
+    players: Arc<RwLock<HashMap<PlayerId, Player>>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+impl DyingstarPropsPlugin {
+    pub fn new() -> Self {
+        info!("🔧 DyingstarPropsPlugin: Creating new instance");
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build plugin runtime"),
+        );
+        Self {
+            name: "dyingstar_props".to_string(),
+            boxes50cm: Arc::new(RwLock::new(HashMap::new())),
+            planets: Arc::new(RwLock::new(HashMap::new())),
+            // object_registry: Arc::new(GorcObjectRegistry::new()),
+            players: Arc::new(RwLock::new(HashMap::new())),
+            runtime,
+        }
+    }
+}
+
+#[async_trait]
+impl SimplePlugin for DyingstarPropsPlugin {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn version(&self) -> &str {
+        "1.0.0"
+    }
+
+    async fn register_handlers(&mut self, events: Arc<EventSystem>, context: Arc<dyn ServerContext>) -> Result<(), PluginError> {
+        info!("🔧 DyingstarPropsPlugin: Registering event handlers...");
+
+        // clone the plugin runtime so sync handlers can spawn tasks onto it without requiring
+        // a reactor on the current thread.
+        let runtime_for_handlers = self.runtime.clone();
+        // separate clone for the client spawn_request handler (each handler should capture its own Arc<Runtime>)
+        let runtime_for_spawn = self.runtime.clone();
+        // create per-handler runtime clones so each `move` closure takes its own Arc and doesn't move the same value twice
+        let runtime_for_new_player = self.runtime.clone();
+        let runtime_for_players_update = self.runtime.clone();
+        let runtime_for_disconnect = self.runtime.clone();
+        let runtime_for_props_update = self.runtime.clone();
+
+
+        // register_handlers runs inside an async runtime — spawn tasks directly with tokio::spawn
+        // (remove the previous runtime construction/Handle logic)
+
+        // on_plugin expects a synchronous callback returning Result<_, EventError>.
+        // spawn an async task to perform async work inside the handler.
+        let players_clone = self.players.clone();
+        let planets_clone = self.planets.clone();
+        let events_clone = events.clone();
+        events.on_plugin("propsplugin", "new_player", move |event: NewPlayerData| {
+            let players = players_clone.clone();
+            let events = events_clone.clone();
+            let runtime = runtime_for_new_player.clone();
+            let planets = planets_clone.clone();
+            runtime.spawn(async move {
+                println!("PROP Receive new player: {:?}", event);
+                info!("🔧 DyingstarPropsPlugin: ✅ New player connected: {} ({})", event.object_data.name, event.object_uuid);
+
+                // TODO get player from persistence service
+                
+
+                let sandbox_uuid = {
+                    let planets = planets.read().await;
+                    match planets.get("SandBox") {
+                        Some(uuid) => uuid.clone(),
+                        None => {
+                            error!("🔧 DyingstarPropsPlugin: ❌ 'SandBox' planet not found in planets map!");
+                            "".to_string()
+                        }
+                    }
+                };
+                let planet51_uuid = {
+                    let planets = planets.read().await;
+                    match planets.get("P5_M1") {
+                        Some(uuid) => uuid.clone(),
+                        None => {
+                            error!("🔧 DyingstarPropsPlugin: ❌ 'P5_M1' planet not found in planets map!");
+                            "".to_string()
+                        }
+                    }
+                };
+                let planet3_uuid = {
+                    let planets = planets.read().await;
+                    match planets.get("Gaea") {
+                        Some(uuid) => uuid.clone(),
+                        None => {
+                            error!("🔧 DyingstarPropsPlugin: ❌ 'Gaea' planet not found in planets map!");
+                            "".to_string()
+                        }
+                    }
+                };
+
+                // Set default coordinates based on spawn_point
+                let spawn_point = event.object_data.spawn_point;
+                let (base_x, base_y, base_z, parent_uuid) = match spawn_point {
+                    1 => (10500.0, 0.5, 10500.0, "ed20bda3-f6f3-4053-b9de-968f73ebc44c".to_string()), // Sandbox surface => city
+                    // 2 => (-2422100.0, 100.0, 0.0, sandbox_uuid), // Sandbox
+                    2 => (0.0, 2000.5, 0.0, "0aae4c9b-1ad1-43ef-831a-464be950eac1".to_string()), // spawn building
+                    3 => (0.0, 5.0, -152.0, "563a2ce7-4be8-4696-bb5d-fadb3f75700f".to_string()), // moon 5_1 => storage warehouse 1
+                    // 4 => (-1200100.0, 0.0, 0.0, planet51_uuid), // moon 5_1
+                    4 => (-243722.93, 667380.49, -471517.80, planet51_uuid), // moon 5_1
+                    5 => (66028.0, 1159480.0, -1577692.0, planet3_uuid), // planet 3 (Gaea)
+                    _ => (-2422100.0, 100.0, 0.0, sandbox_uuid),
+                };
+
+
+                // store in variable z the number of players and multiply it by 2.0
+                // The goal is to not spawn in same place (temporary code)
+                let player_count = players.read().await.len() as f64;
+                let row = (player_count / 20.0).floor();
+                let col = player_count % 20.0;
+                let z = col * 5.0;
+                let y = row * 5.0;
+
+                let player = props::player::Player::new(
+                    event.object_data.name.clone(),
+                    Vec3::new(base_x, base_y + y, base_z + z),
+                    // Vec3::new(-2125000.667, 249.366 + y, 6000.0 + z), // City
+                    Vec3::new(0.0, 0.0, 0.0),
+                    event.object_uuid.clone(),
+                );
+
+                // Send to pluginplayer for gorc integration
+                if let Err(e) = events
+                    .emit_plugin("genericprops", "create_object", &serde_json::json!({
+                        "object_type": "player",
+                        "object_uuid": player.uuid,
+                        "object_data": {
+                            "name": player.name,
+                            "position": player.position,
+                            "rotation": player.rotation,
+                            "parent_id": parent_uuid,
+                            // "parent_id": "65345350-5a40-4f44-a3c1-0ca5641cb97a", // Tarsis 5
+                            // "parent_id": "c27c3d25-cdeb-4fef-a794-30f684fd8f67", // tarsis_5_2
+
+                        }
+                    }))
+                    .await
+                {
+                    tracing::error!("Failed to emit plugin event to player plugin: {}", e);
+                }
+
+                players.write().await.insert(player.uuid, player.clone());
+            });
+            Ok(())
+        }).await.unwrap();
+
+        // no runtime cloning needed; use tokio::spawn in handlers
+
+        // // create fresh clones — each handler must capture its own Arc so we don't move the same value into multiple closures
+        // let boxes50cm_for_spawn = self.boxes50cm.clone();
+        // let boxes50cm_for_updatepos = self.boxes50cm.clone();
+        let events_for_spawn = events.clone();
+        // // spawn requests will use tokio::spawn
+
+        // we receive spawn_request from godot client (press key for example)
+        // we will spawn a genericobject (box50cm, box4m, ship, etc)
+        // Typed (JSON or bitcode); the payload is the request itself, without the
+        // `{player_id, data}` wrapper `on_client` used to give.
+        events.on_client_packed("props", "spawn_request", move |request: ds_protocol::SpawnRequest, _player_id: PlayerId, _connection: ClientConnectionRef| {
+            let event = request.into_value();
+            // prepare clones/local copies used by the async task so they are moved, not the outer variables
+            let events = events_for_spawn.clone();
+
+
+            // prepare clones for the async task
+            let events_task = events.clone();
+            let event_task = event.clone();
+            let runtime = runtime_for_spawn.clone();
+            
+            runtime.spawn(async move {
+                // 1/ generate an uuid
+                let uuid = uuid::Uuid::new_v4().to_string();
+
+                // 2/ send to plugin genericobject for creation in gorc
+                // TODO: perhaps change the "object_data" with the data deceived to be dynamic, to test
+                if let Err(e) = events_task.emit_plugin("genericprops", "create_object", &serde_json::json!({
+                    "object_type": event_task["entity"],
+                    "object_uuid": uuid,
+                    "object_data": {
+                        "position": event_task["position"],
+                        "rotation": {"x":0.0, "y": 0.0, "z":0.0},
+                        "scenename": event_task["scenename"],
+                        "parent_id": event_task["parent_id"],
+                    } 
+                })).await {
+                    tracing::error!("Failed to emit plugin event to genericprops: {}", e);
+                }
+            });
+
+            // keep original `event` available for sync logging (we cloned for the task)
+            println!("PROP (sync) Receive spawn_request: {:?}", event);
+            Ok(())
+        }).await.unwrap();
+
+
+        let events_clone2 = events.clone();
+        // clone players map for the players_position_update handler so we don't capture &mut self
+        let players_for_players_update = self.players.clone();
+
+        // prepare clones for player-disconnected handler (no await in sync closure)
+        let players_for_disconnect = self.players.clone();
+        let events_for_disconnect = events.clone();
+        let events_clone3 = events.clone();
+
+        let planets_clone = self.planets.clone();
+        let runtime = self.runtime.clone();
+        events.on_plugin("props", "planet", move |event: serde_json::Value| {
+            info!("props plugin received planet event: {:?}", event);
+            let planets = planets_clone.clone();
+            // Spawn an async task to handle the event
+            runtime.spawn(async move {
+                let planet_name = event["object_data"]["name"].as_str().unwrap_or("");
+                let planet_uuid = event["object_uuid"].as_str().unwrap_or("");
+                if !planet_name.is_empty() && !planet_uuid.is_empty() {
+                    planets.write().await.insert(planet_name.to_string(), planet_uuid.to_string());
+                    info!("🔧 DyingstarPropsPlugin: ✅ Registered planet '{}' with UUID {}", planet_name, planet_uuid);
+                } else {
+                    error!("🔧 DyingstarPropsPlugin: ❌ Invalid planet data received: {:?}", event);
+                }
+            });
+            Ok(())
+        }).await.unwrap();
+        
+
+        info!("🔧 DyingstarPropsPlugin: ✅ All handlers registered successfully!");
+        Ok(())
+    }
+
+    async fn on_init(&mut self, context: Arc<dyn ServerContext>) -> Result<(), PluginError> {
+        let config = ds_common::config::Config::new("ds_props");
+        // get the log level from plugin.toml config file
+        let log_level = config.get_value("log_level")
+            .and_then(|v| v.as_str())
+            .unwrap_or("info");
+       
+        ds_common::logging::init(log_level);
+
+        info!("🔧 DyingstarPropsPlugin: Starting up!");
+
+        let planets_clone = self.planets.clone();
+        self.runtime.spawn(async move {
+            println!("Waiting 2 seconds before emitting planet object...");
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+            let result: Result<(), PluginError> = async {
+
+                info!("Waiting 2 seconds before emitting planet object...");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+                info!("Send init to gameserver plugin to connect to GORC server...");
+                context.events().emit_plugin("gameserverplugin", "init_server", &serde_json::json!({})).await
+                .map_err(|e| PluginError::ExecutionError(format!("failed to emit plugin event: {}", e)))?;
+
+                // wait 2 seconds, time to connect to the first game server
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+                context.events().emit_plugin(
+                    "externalservices",
+                    "resourcesdynamic",
+                    &serde_json::json!({
+                        "event_type": "init",
+                        "data": {
+                            "system_internal_name": "tarsis",
+                            "duration_s": 1,
+                            "frequency": 2,
+                            "from_timestamp": Utc::now().timestamp(),
+                        }
+                    }),
+                ).await.map_err(|e| PluginError::ExecutionError(format!("failed to emit plugin event: {}", e)))?;
+
+                Ok(())
+            }.await;
+            if let Err(e) = result {
+                error!("Error in initialization async task: {}", e);
+            }
+        });
+        
+        info!("🔧 DyingstarPropsPlugin: ✅ Initialization complete!");
+        Ok(())
+    }
+
+    async fn on_shutdown(&mut self, context: Arc<dyn ServerContext>) -> Result<(), PluginError> {
+        context.log(
+            LogLevel::Info,
+            "🔧 DyingstarPropsPlugin: Shutting down!",
+        );
+
+        // TODO: Add your cleanup logic here
+
+        info!("🔧 DyingstarPropsPlugin: ✅ Shutdown complete!");
+        Ok(())
+    }
+}
+
+// Create the plugin using the macro
+create_simple_plugin!(DyingstarPropsPlugin);

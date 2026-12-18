@@ -1,0 +1,66 @@
+# --------------------------------------------------------- #
+# Dockerfile.server — Builds only the Horizon server binary #
+# Used by Skaffold for local dev (split build mode)         #
+# --------------------------------------------------------- #
+FROM rust:1.94.1-bookworm AS builder
+
+WORKDIR /build
+
+# Copy the Horizon workspace (server + internal crates)
+COPY Horizon/ Horizon/
+# The plugins' lock: the server must link the very crate versions the plugins were
+# built with (types such as bytes::Bytes cross the dylib boundary). Cargo keeps every
+# version it finds in it and only adds the crates the server alone uses.
+COPY Cargo.lock Horizon/Cargo.lock
+
+# Build the server binary with BuildKit cache for fast incremental rebuilds
+RUN --mount=type=cache,target=/build/Horizon/target \
+    --mount=type=cache,target=/usr/local/cargo/registry \
+    cd Horizon && cargo build --release && \
+    cp target/release/horizon /horizon
+
+# ---- Runtime ---- #
+FROM ubuntu:24.04
+
+ARG UID=1000
+ARG GID=1000
+# The registry cache keeps the apt layer below: the workflows pass the ISO week here so the Ubuntu
+# security updates are picked up at least once a week.
+ARG APT_CACHE_WEEK=none
+
+# Ubuntu 24.04 (glibc 2.39), not 22.04 (2.35): the server and the plugins it loads are built on
+# rust:*-bookworm (glibc 2.36) and must not run on an older glibc than they were linked against.
+# No dnsutils: ds_game_server resolves the Godot server pool itself (see entrypoint.sh).
+RUN echo "apt cache week: ${APT_CACHE_WEEK}" \
+    && apt-get update \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+
+# 24.04 ships a default `ubuntu` user with UID/GID 1000: remove it so appuser keeps 1000.
+RUN if id ubuntu >/dev/null 2>&1; then userdel -r ubuntu; fi \
+    && groupadd --gid $GID appgroup \
+    && useradd --uid $UID --gid $GID -m appuser
+
+RUN mkdir -p /app /app/plugins
+
+# Config
+COPY .docker/production_config.toml /app/config.toml
+
+# NOTE: plugins.toml, ds_genericprops' props/ and startup_items.json are NOT
+# copied here. They ship in the horizon-data image (.docker/Dockerfile.data),
+# mounted at /app/data (+ /app/props and /app/ds_genericprops) by the chart's
+# copy-props init container, so a JSON or TOML edit never rebuilds this image.
+# entrypoint.sh installs /app/data/plugins.toml as /app/plugins.toml at startup.
+
+# Server binary
+COPY --from=builder /horizon /app/server
+
+# Entrypoint
+COPY .docker/entrypoint.sh /app/entrypoint.sh
+
+RUN chown -R appuser:appgroup /app && chmod +x /app/entrypoint.sh
+
+USER appuser
+EXPOSE 7040
+WORKDIR /app
+ENTRYPOINT [ "/app/entrypoint.sh" ]

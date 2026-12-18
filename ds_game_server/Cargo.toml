@@ -7,28 +7,39 @@ authors = ["Your Name <your.email@example.com>"]
 license = "MIT"
 repository = "https://github.com/Far-Beyond-Dev/your-plugin"
 
+[package.metadata]
+documentation_url = "https://github.com/DyingStar-game/horizonserver/"
+
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 # Event system (CLI will update this to horizon_event_system)
-horizon_event_system = { path = "../Horizon/crates/horizon_event_system" }
+horizon_event_system = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-tokio = { version = "1.0", features = ["full"] }
+serde_json = { version = "1.0.143", features = ["raw_value"] }
+tokio = { version = "1.48", features = ["full"] }
 async-trait = "0.1"
 tracing = { version = "0.1", features = ["log"] }
 tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+tracing-subscriber = "0.3"
+toml = "0.9"
+ds_common = { path = "../ds_common" }
+ds_protocol = { workspace = true }
+fake = { version = "4", features = ["derive"] }
 
 # Optional: Additional commonly used dependencies
 uuid = { version = "1.0", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
+# Kubernetes API calls of the autoscaler (k8s.rs), in-cluster CA added at runtime.
+reqwest = { version = "0.12.23", default-features = false, features = ["rustls-tls-webpki-roots"] }
 tokio-tungstenite = "0.27.0"
 url = "2.5.7"
 futures-util = { version = "0.3.28", default-features = false, features = ["sink", "std"] }
 futures = "0.3"
 websocket = "0.27"
+dotenvy = "0.15"
+once_cell = "1.19"
 
 [dev-dependencies]
 tokio-test = "0.4"

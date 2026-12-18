@@ -1,0 +1,228 @@
+# ============================================================================
+# DyingStar plugins configuration
+# ============================================================================
+#
+# log_level (every plugin): a level or EnvFilter directives, e.g.
+# "info,dyingstar_generic_props::lod=debug". The GORC per-object INFO chatter of
+# horizon_event_system (zone entered/exited, subscribed) is silenced unless the
+# directives name horizon_event_system: "info,horizon_event_system=info" restores it.
+[ds_game_server]
+log_level = "info"
+# Interest management (docs/server-meshing.md): a Godot server that announces `interest` gets
+# only the objects near its players, NPCs and rolling vehicles, and lets go of what stays far,
+# instead of every object of its zones kept for its lifetime. Needs the game with
+# DyingStar-game/DyingStar#611 (a joining player waits forever for their building without it).
+server_interest = true
+# Godot servers pool. game_servers is a static list of addresses; game_servers_dns
+# is a "host:port" resolved again every minute, every address it returns joins the
+# pool (on kubernetes: the headless godotserver service, one IP per ready pod).
+# The GAME_SERVER_HOST env var overrides game_servers_dns (a godotserver run
+# outside the cluster, e.g. host.minikube.internal; port 8980 when omitted).
+game_servers = []
+game_servers_dns = "godotserver:8980"
+
+# Values posible for servers_mode:
+#  * "single" (only 1 server)
+#  * "development" (multiple servers: game_servers list and/or game_servers_dns)
+#  * "production" (same as development + the pool sized on kubernetes, see autoscale_*)
+# The GAME_SERVER_AUTOSCALE env var turns the autoscaler on ("1"), in dry run
+# ("dry-run") or off ("0") whatever the mode: one file for minikube and preprod.
+servers_mode = "development"
+
+# Pool autoscaling (servers_mode "production" or GAME_SERVER_AUTOSCALE): Horizon keeps
+# autoscale_min_idle idle servers ready by raising the replicas of the godotserver
+# Deployment, and gives back the idle ones above autoscale_max_idle once idle for
+# autoscale_scale_down_after_secs: their pod is marked (pod-deletion-cost) then the
+# replicas go down. A server holding zones is never given back. Needs the horizon
+# chart's Role (deployments get, deployments/scale patch, pods list/patch).
+autoscale_deployment = "godotserver"
+autoscale_pod_selector = "app.kubernetes.io/name=godotserver"
+# A split takes up to 4 idle servers at once.
+autoscale_min_idle = 4
+autoscale_max_idle = 6
+autoscale_min_replicas = 5
+# Node1 holds ~45 pods at 12 GiB each.
+autoscale_max_replicas = 40
+autoscale_scale_down_after_secs = 600
+# No scale-down while the pool connects after a Horizon start.
+autoscale_startup_grace_secs = 300
+# A pod unschedulable longer than this means the cluster is full: no more replicas.
+autoscale_unschedulable_after_secs = 120
+# Idle servers on these nodes (names) are given back first: overflow nodes.
+autoscale_drain_first_nodes = []
+autoscale_dry_run = false
+
+# Dynamic server meshing (ignored in single mode). A Godot server owns a list of
+# zones (space, or one planet, optionally bounded). When a server saturates, whole
+# zones are handed to an idle server of the pool; when one of its zones holds most
+# of its players, that zone is cut in pieces and each piece goes to its own idle
+# server; a server left with a single zone gets that zone cut in pieces and keeps
+# one. A server over a players: split rule is cut in players / N + 1 pieces (238
+# players at players:80 = 3), at most 4 idle servers per split. Sibling servers are
+# merged back when the load drops.
+
+# When a server is split (default "tps:20"):
+#  * "tps:20"     => split when the achieved physics ticks/s stay under 20
+#  * "players:50" => split when more than 50 players are connected on a server
+#  * "players:50 or tps:20" => split on whichever comes first
+# The players count alone misses the servers whose players are costly: on
+# 2026-10-20, 72 NPCs walking in a dense village held a server at 30 tps.
+# preprod 2026-11-07: tps:50 split 14 players on short dips, the halves were merged
+# back right away and the hand-overs froze them 10-25 s, three times a cycle.
+split_rule = "players:65 or tps:40"
+# Players the placement of new players gives a server at most (default: the
+# players: threshold of split_rule, none without one); past it the
+# arrivals go to another server, or wait in genericprops' queue. Above split_rule,
+# so the split of a busy server starts while the arrivals still have room on it:
+# equal to it, the server never goes over the rule and is never split.
+placement_capacity = 80
+# When the two sibling servers of a split are merged back, mirror of split_rule
+# (default "players:10"):
+#  * "players:10" => merge when the sum of their players is under 10
+#  * "tps:50"     => merge when both run above 50 ticks/s
+#  * "players:10 and tps:50" => merge when both hold
+merge_rule = "players:25"
+# Seconds split_rule must hold without interruption before the split starts
+# (default 10). Counted in time, not in serverinfo reports: an overloaded Godot
+# reports late, its late sample counts for the whole gap.
+split_after_samples = 30
+# Seconds merge_rule must hold without interruption before the merge starts
+# (default 30). Longer than split_after_samples so a passing dip in the load does
+# not merge servers that would be split again right after.
+merge_after_samples = 180
+# Seconds to wait for the genericprops objects snapshot used to plan a split/merge
+# (default 5).
+snapshot_timeout_secs = 5
+# Hand-over of players to a server (split, merge, re-homing): the props are sent
+# first, then Horizon waits for the server to be ready, and only then moves the
+# players.
+# Minimum wait, in seconds, after the props were sent (default 5).
+split_warmup_secs = 5
+# Maximum wait, in seconds, when the server never reports itself ready: the
+# players are moved anyway (default 30).
+split_warmup_max_secs = 30
+# The server is ready once a serverinfo reports at least this tps with no terrain
+# chunk left to load (default 58).
+split_ready_tps = 58
+# Physics ticks/s under which a server takes no new player (default 45): the
+# arrivals wait in the queue of genericprops until it is back above, or until a split
+# gives them a server with room. Keep it at or under the tps: threshold of split_rule:
+# a server in between takes no player and is never split for it (warned at startup).
+placement_min_tps = 40
+# Split a server for its villages (default true): when the villages cannot be
+# spawned fast enough (the servers owning unspawned ones already wait for 2 each),
+# part of such a server's zones and villages goes to an idle server, which spawns
+# them in parallel. The cut shares the villages to spawn, moves at most 25 % of its
+# players, keeps 2 idle servers for the splits for players, and the pair is not
+# merged back for 180 s.
+village_split = true
+
+[ds_genericprops]
+log_level = "info"
+# A new player gets an apartment in a mining village holding at most
+# max_players_per_village players; village_free_reserve places are kept ahead of
+# the arrivals by asking Godot for the closest unspawned villages (see the root
+# plugins.toml).
+max_players_per_village = 25
+village_free_reserve = 100
+# On top of village_free_reserve: villages kept ahead for each server that owns
+# villages and takes players (default 1). A village takes Godot 16-20 s to spawn,
+# while every server is given players: one reserve for the whole pool ran dry.
+village_reserve_per_server = 1
+# Metres around a village's centre its habs stand in (default 200; the mining
+# layout spans ~165 m): a village whose disc crosses a zone border is asked for
+# after the ones inside one zone, its habs would be split between two servers.
+village_radius = 200
+# Villages kept spawned ahead even with nobody arriving, from the start (default
+# 15, 0 = only on arrivals): spawned on arrivals only, 600 players waited 110 s in
+# the queue. Spawned villages are persisted: only a persistence reset costs again.
+# At startup new players wait in the queue until those villages all have their habs.
+prespawn_villages = 15
+# A player (new, or back from an earlier session) whose village is on a server
+# taking no new player (over placement_capacity, under placement_min_tps, in a split
+# or merge) waits in a queue, told so by a "queued" message, until that server takes
+# players again, however long it takes: a server that refuses is never given a
+# player. A returning player always spawns in its own apartment. When no room can
+# come (no server takes players, no split running, no idle server left) or every
+# village is full, a waiting player is disconnected after 15 s: "All servers are full".
+# Players a server is given at most every 2 s, from the queue or not (default 10,
+# 0 = no limit): letting 49 queued players in at once took a server from 61 to 14 tps.
+queue_admit_per_server = 8
+# Seconds between two saves of every connected player's position / rotation / parent
+# to persistence (default 60, 0 = on disconnect only). Saved on disconnect anyway.
+player_save_interval_secs = 60
+# Threads delivering the channel updates to the clients (default 4). Each serves
+# its share of the objects; one thread was the ceiling of the whole replication at
+# ~800 players (100 % of its core, preprod 2026-11-03).
+lod_workers = 4
+
+[ds_player_authentication]
+log_level = "info"
+
+[ds_props]
+log_level = "info"
+
+[ds_services]
+log_level = "info"
+resources_dynamic_address = "service-resourcesdynamic:9200"
+
+[ds_audio]
+log_level = "info"
+
+# ============================================================================
+# ds_bridge — WebSocket bridge to external services
+# Each service entry defines a WS server to connect to and which Horizon events
+# to subscribe and forward. Events received from the service are re-emitted
+# back into the Horizon event system.
+#
+# subscribe key format:
+#   "core:<event_name>"             — subscribe to a core Horizon event
+#   "plugin:<plugin_name>:<event>"  — subscribe to a plugin-to-plugin event
+# ============================================================================
+[ds_bridge]
+log_level = "info"
+
+# Example service: uncomment and configure as needed
+# [[ds_bridge.services]]
+# name = "scoring"
+# url = "ws://scoring-service:8080"
+# subscribe = [
+#     "core:player_connected",
+#     "core:player_disconnected",
+#     "plugin:ds_player_authentication:player_authenticated",
+# ]
+
+[[ds_bridge.services]]
+name = "persistence"
+url = "ws://service-persistence:9100/ws"
+subscribe = [
+    "plugin:genericprops:create_object",
+    "plugin:genericprops:create_object_from_gameserver",
+    "plugin:genericprops:update_object",
+    "plugin:genericprops:update_object_from_external",
+    "plugin:genericprops:delete_object",
+    "plugin:bridge_persistence:get_all_items",
+    "plugin:bridge_persistence:player_spawn",
+    # Position / rotation / parent of the players (on disconnect, and every
+    # player_save_interval_secs), merged by persistence like an update_object.
+    "plugin:bridge_persistence:update_object",
+]
+
+# ── Monitoring service ── forwards events used for Prometheus metrics
+[[ds_bridge.services]]
+name = "monitoring"
+url = "ws://service-monitoring:9300/ws"
+subscribe = [
+    "core:player_connected",
+    "core:player_disconnected",
+    "plugin:genericprops:create_object",
+    "plugin:genericprops:create_object_from_gameserver",
+    "plugin:ds_player_authentication:player_authenticated",
+    "plugin:ds_game_server:server_registered",
+    "plugin:ds_game_server:server_unregistered",
+]
+
+[[ds_bridge.services]]
+name = "weather"
+url = "ws://service-weather:9400/ws"
+subscribe = []

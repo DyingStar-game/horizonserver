@@ -2,15 +2,51 @@
 
 ## Local setup
 
-To build the plugins and launch the horizon server follow the steps:
+The Horizon server itself lives in `Horizon/`, a git submodule pointing at
+[DyingStar-game/Horizon](https://github.com/DyingStar-game/Horizon) — our fork,
+where `main` mirrors upstream and our patches sit on `ds-develop`. Clone with
+submodules:
+
 - Install Docker
-- Clone the repository `git clone https://github.com/DyingStar-game/horizonserver.git`
+- Clone the repository `git clone --recurse-submodules https://github.com/DyingStar-game/horizonserver.git`
+  (already cloned without `--recurse-submodules`? `scripts/install.sh` fixes it up)
 - Run `docker compose up -d` to start the dev environment
 - Enter the docker container with `docker exec -it horizon_1 bash`
-- Run `scripts/install.sh` to clone the horizon repository
-- Modify the bind address in `Horizon/config.toml` to `0.0.0.0:7040`
+- Run `scripts/install.sh` to check out the pinned Horizon commit and drop in the configs
+- You can modify the `game_server_address` in `plugins.toml` to `host.docker.internal:8980` if you are not on linux
 - Run `scripts/build.sh` to build the plugins
 - Run `scripts/run.sh` to start the horizon server
+
+The two runtime configs live in this repo, not in the fork: `dev_config.toml`
+(bind address, GORC settings — passed to the server as `--config`) and
+`plugins.toml`. `scripts/install.sh` copies both into `Horizon/`, where the
+server reads them. Edit them here; anything you change directly inside
+`Horizon/` is overwritten on the next `install.sh`.
+
+To pull in upstream Horizon changes or to add a patch of our own, see
+[docs/horizon-fork.md](docs/horizon-fork.md).
+
+## Player authentication
+
+`ds_player_authentication` verifies the Keycloak access token of each `player/init`
+(signature against the realm's JWKS, `exp`, `iss`) and forwards its realm roles
+(`realm_access.roles`) to the Godot servers, as `roles` in the player's `object_data`.
+A player is an NPC bot (`is_npc` in `object_data`) only if its token has the realm role
+`npc`: the `is_npc` the client sends in `player/init` is ignored (a warning is logged when
+it claims `true` without the role), except with `BYPASS_AUTH=true`, where there are no roles.
+Environment variables:
+
+- `OIDC_ISSUER` — the realm issuer, exactly the `iss` of the tokens:
+  `https://auth-preprod.dyingstar-game.com/realms/dyingstar` (preprod),
+  `https://auth.dyingstar-game.com/realms/dyingstar` (prod),
+  `http://auth.dyingstar.local/realms/dyingstar` (dev cluster). Required: with
+  verification on and no issuer, every login is rejected.
+- `OIDC_JWKS_URL` — optional, where to fetch the keys (default
+  `<OIDC_ISSUER>/protocol/openid-connect/certs`), e.g. the in-cluster Keycloak service.
+- `VERIFY_JWT_SIGNATURE` — `false` decodes the token without verifying it (local
+  dev only: anyone can then forge an identity and roles). Default: verified.
+  `docker-compose.yml` and `scripts/run.sh` set it to `false`.
+- `BYPASS_AUTH` — `true` ignores the token altogether (random player, no roles).
 
 ## Send a message to all players
 
@@ -125,7 +161,7 @@ Horizon will give to the client the player spwan position
 Do the relation between Horizon and game server
 
 
-### dyingstar_props
+### ds_props
 
 Manage the props database
 

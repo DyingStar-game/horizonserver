@@ -21,7 +21,8 @@
 //! **Transforms and epochs.** A transform is in the frame of the object's parent. Every
 //! frame carries the object's epoch, bumped by the server at each change of parent: a
 //! transform is applied only under the object's epoch, and only if its `seq` is newer
-//! than the last applied one. That epoch comes from the zone entry, then only from a
+//! than the last applied one (a `move`'s, than the last `move`: see
+//! [`MOVE_OVERTAKE_WINDOW`]). That epoch comes from the zone entry, then only from a
 //! `move` declaring its `parent_id`: the object's other reliable updates carry the epoch
 //! of the moment they were queued, older than the declaration or newer and ahead of it,
 //! and following them would apply a position under a parent it does not belong to.
@@ -60,6 +61,12 @@ const PLAIN_GORC_EVENTS: &[&str] = &["gorc_zone_enter", "gorc_zone_exit"];
 /// The event that moves a player: `update_property`'s position is ignored for them.
 const MOVE_EVENT: &str = "move";
 
+/// How many `seq` a `move` may lag behind a transform of another event of its channel and
+/// still be applied (it was overtaken). Far below the half of the `u16` range where
+/// wrapping counters stop comparing: a seated body turning its head sends updates for
+/// as long as it rides, and no move.
+const MOVE_OVERTAKE_WINDOW: u16 = 256;
+
 /// The key of a `move` (or of a generic prop's update) that declares the object's new parent.
 const PARENT_KEY: &str = "parent_id";
 
@@ -77,8 +84,9 @@ pub struct Drops {
     pub replayed: u64,
     /// A transform under another epoch than the object's current one.
     pub stale_epoch: u64,
-    /// A transform older than (or the same as) the last one applied: the sum of
-    /// `stale_seq_repeat`, `stale_seq_late` and `stale_seq_other_event`.
+    /// A transform older than (or the same as) the last one applied (for a `move`, the
+    /// last `move` applied): the sum of `stale_seq_repeat`, `stale_seq_late` and
+    /// `stale_seq_other_event`.
     pub stale_seq: u64,
     /// The same `seq` as the last transform applied, of the same event: the server's
     /// repeat of a version already applied (or the wire's duplicate of a datagram).
@@ -87,12 +95,13 @@ pub struct Drops {
     /// sends one stream's frames in `seq` order: overtaken on the wire.
     pub stale_seq_late: u64,
     /// An older `seq` than the last transform applied, which was of another event of
-    /// the channel (`move` and `update_property` share the channel's `seq`).
+    /// the channel (`move` and `update_property` share the channel's `seq`). Never a
+    /// `move`: a move is judged against the moves only.
     pub stale_seq_other_event: u64,
-    /// Among `stale_seq_other_event`: `move` versions newer than every `move` received
-    /// so far, so never applied. Counted once per version, not per copy. The rest of
-    /// `stale_seq_other_event` costs no position.
-    pub stale_seq_move_unseen: u64,
+    /// Not a drop: `move` versions applied though a newer transform of another event of
+    /// the channel came first. Before moves were judged against the moves only, each was
+    /// a position lost for good (`unseen`), its repeats with it.
+    pub move_overtaken: u64,
     /// Not a drop: transforms received (applied or dropped), the base of the ratios.
     pub transforms: u64,
     /// Not a drop: transforms applied right after one of another event of the channel.
@@ -129,7 +138,7 @@ struct Stream {
     /// Event of the last transform applied (`move`, `update_property`...), to tell the
     /// drops apart.
     last_event: Option<String>,
-    /// GORC `seq` of the newest `move` received, applied or dropped.
+    /// GORC `seq` of the last `move` applied.
     last_move_seq: Option<u16>,
     /// The last transform applied, while it is in the object's current frame.
     transform: Option<TransformUpdate>,
@@ -479,30 +488,54 @@ impl Reassembler {
         }
         let stream = self.streams.entry((handle, channel)).or_default();
         let same_event = stream.last_event.as_deref().is_none_or(|last| last == event);
-        let unseen_move =
-            event == MOVE_EVENT && stream.last_move_seq.is_none_or(|last| is_newer(seq, last));
-        if unseen_move {
-            stream.last_move_seq = Some(seq);
-        }
-        if let Some(last) = stream.last_seq.filter(|last| !is_newer(seq, *last)) {
+        // A `move` is judged against the moves only. The channel's other events share its
+        // `seq`, and a player's `update_property` carries a transform the client does not
+        // read: judged against it, the one move that put a body in its seat (sent once, a
+        // seated body never moves in its vehicle's frame) was lost with all its repeats when
+        // the seat's own update overtook it, and the body sat at the door for the whole ride.
+        // Within MOVE_OVERTAKE_WINDOW of the channel's last transform only: further, the
+        // `seq` the move came after is too old to compare (it wraps) and the move is no news.
+        let is_move = event == MOVE_EVENT;
+        let last_move = stream.last_move_seq.filter(|_| is_move);
+        let stale = if let Some(last) = last_move.filter(|last| !is_newer(seq, *last)) {
+            Some((last, true))
+        } else if let Some(last) = stream.last_seq.filter(|last| !is_newer(seq, *last)) {
+            let news = is_move && last.wrapping_sub(seq) <= MOVE_OVERTAKE_WINDOW;
+            (!news).then_some((last, same_event))
+        } else {
+            None
+        };
+        if let Some((last, same)) = stale {
             self.drops.stale_seq += 1;
-            if unseen_move {
-                self.drops.stale_seq_move_unseen += 1;
-            }
-            match (seq == last, same_event) {
+            match (seq == last, same) {
                 (true, _) => self.drops.stale_seq_repeat += 1,
                 (false, true) => self.drops.stale_seq_late += 1,
                 (false, false) => self.drops.stale_seq_other_event += 1,
             }
             return;
         }
-        if !same_event {
-            self.drops.applied_after_other_event += 1;
+        if is_move {
+            stream.last_move_seq = Some(seq);
         }
-        if stream.last_event.as_deref() != Some(event) {
-            stream.last_event = Some(event.to_string());
+        let overtaken = stream.last_seq.is_some_and(|last| !is_newer(seq, last));
+        if overtaken {
+            self.drops.move_overtaken += 1;
+        } else {
+            if !same_event {
+                self.drops.applied_after_other_event += 1;
+            }
+            if stream.last_event.as_deref() != Some(event) {
+                stream.last_event = Some(event.to_string());
+            }
+            stream.last_seq = Some(seq);
+            if stream
+                .last_move_seq
+                .is_some_and(|last| seq.wrapping_sub(last) > MOVE_OVERTAKE_WINDOW)
+            {
+                // Out of the window: what follows is judged against `last_seq` again.
+                stream.last_move_seq = None;
+            }
         }
-        stream.last_seq = Some(seq);
         stream.moves = true;
         stream.transform = Some(without_extra(transform.clone()));
         // The updates of other events of the channel are delivered with this frame's
@@ -850,7 +883,7 @@ mod tests {
         );
         assert_eq!(messages(&mut r, property).len(), 1);
         assert_eq!(r.drops().applied_after_other_event, 1);
-        // The repeat of the move is now older than the channel's last transform.
+        // The repeat of the move is judged against the moves: a repeat, not news.
         assert!(messages(&mut r, mv(5, 5.0)).is_empty());
         let drops = r.drops();
         assert_eq!(
@@ -859,16 +892,15 @@ mod tests {
                 drops.stale_seq_other_event,
                 drops.stale_seq_repeat
             ),
-            (1, 1, 0)
+            (1, 0, 1)
         );
-        // That copy of the move costs nothing: the client has this position.
-        assert_eq!(r.drops().stale_seq_move_unseen, 0);
         assert_eq!(messages(&mut r, mv(7, 6.0)).len(), 1);
         assert_eq!(r.drops().applied_after_other_event, 2);
+        assert_eq!(r.drops().move_overtaken, 0);
     }
 
     #[test]
-    fn a_move_never_received_before_a_newer_property_is_counted_once() {
+    fn a_move_overtaken_by_a_newer_property_is_applied_once() {
         let mut r = entered();
         let mv = |seq, x| gorc(seq, "move/transform", bitcode::encode(&transform(4, x)));
         let property = |seq| {
@@ -879,25 +911,56 @@ mod tests {
             )
         };
         assert_eq!(messages(&mut r, mv(5, 5.0)).len(), 1);
-        // Seq 6 is a move still on its way when the property under seq 7 lands.
+        // Seq 6 is a move still on its way when the property under seq 7 lands: boarding,
+        // the seat's update overtakes the one move that puts the body in the seat.
         assert_eq!(messages(&mut r, property(7)).len(), 1);
-        assert!(messages(&mut r, mv(6, 6.0)).is_empty());
-        assert_eq!(r.drops().stale_seq_move_unseen, 1);
-        // Its repeats are dropped too, but it is one position lost.
+        let out = messages(&mut r, mv(6, 6.0));
+        assert_eq!(out.len(), 1, "the move is the body's place: applied");
+        assert_eq!(out[0]["event_type"], "move");
+        assert_eq!(out[0]["data"]["position"]["x"], 6.0);
+        assert_eq!(r.drops().move_overtaken, 1);
+        // Its repeats are repeats.
         assert!(messages(&mut r, mv(6, 6.0)).is_empty());
         let drops = r.drops();
         assert_eq!(
-            (drops.stale_seq_other_event, drops.stale_seq_move_unseen),
-            (2, 1)
+            (
+                drops.stale_seq_repeat,
+                drops.stale_seq_other_event,
+                drops.move_overtaken
+            ),
+            (1, 0, 1)
         );
+        // The property's seq still bounds the properties: an older one is dropped.
+        assert!(messages(&mut r, property(7)).is_empty());
+        // An older move than the last one applied is late, whatever came between.
+        assert!(messages(&mut r, mv(5, 5.0)).is_empty());
+        assert_eq!(r.drops().stale_seq_late, 1);
         // A property losing to a newer move costs no player position.
         assert_eq!(messages(&mut r, mv(9, 9.0)).len(), 1);
         assert!(messages(&mut r, property(8)).is_empty());
         let drops = r.drops();
         assert_eq!(
-            (drops.stale_seq_other_event, drops.stale_seq_move_unseen),
-            (3, 1)
+            (drops.stale_seq_other_event, drops.move_overtaken),
+            (1, 1)
         );
+    }
+
+    #[test]
+    fn a_body_still_for_a_whole_seq_wrap_moves_again() {
+        let mut r = entered();
+        let mv = |seq, x| gorc(seq, "move/transform", bitcode::encode(&transform(4, x)));
+        assert_eq!(messages(&mut r, mv(5, 5.0)).len(), 1);
+        // Seated: its head turns for longer than half the seq range, and it never moves.
+        for seq in (6..=40_000u16).step_by(100) {
+            let head = gorc(
+                seq,
+                "update_property/transform",
+                bitcode::encode(&transform(4, 5.0)),
+            );
+            assert_eq!(messages(&mut r, head).len(), 1);
+        }
+        assert_eq!(messages(&mut r, mv(40_001, 7.0)).len(), 1, "it stood up");
+        assert_eq!(r.drops().move_overtaken, 0);
     }
 
     fn prop_entered() -> Reassembler {

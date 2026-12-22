@@ -123,6 +123,9 @@ pub struct Server {
     pub pending: Arc<AtomicUsize>,
     /// Its requests of objects near what it simulates (crate::interest).
     pub interest: crate::interest::SharedState,
+    /// `server_registered` was emitted and `server_unregistered` not yet: the two go in
+    /// pairs, whoever counts them (services/monitoring) must not see one without the other.
+    pub announced: Arc<AtomicBool>,
 }
 
 /// Wall-clock time in unix milliseconds.
@@ -241,6 +244,7 @@ impl Server {
             prewarm_sent: Arc::new(Mutex::new(HashMap::new())),
             last_info: Arc::new(Mutex::new(None)),
             interest: Arc::new(Mutex::new(crate::interest::InterestState::default())),
+            announced: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -342,16 +346,34 @@ impl Server {
         }
         self.set_state(ServerState::Running);
 
+        self.announce_registered(context.events());
+        true
+    }
+
+    /// Tells the other plugins and the services that this server simulates zones.
+    fn announce_registered(&self, events: Arc<EventSystem>) {
+        if !self.announced.swap(true, Ordering::SeqCst) {
+            self.announce(events, "server_registered");
+        }
+    }
+
+    /// Tells them it no longer does: lost, or back in the idle pool. Nothing for a server
+    /// that was idle already: the loss of idle servers used to be emitted too, and a
+    /// rollout of the pool brought the count of active servers to 0 with one running
+    /// (preprod, 2026-12-22).
+    pub fn announce_unregistered(&self, events: Arc<EventSystem>) {
+        if self.announced.swap(false, Ordering::SeqCst) {
+            self.announce(events, "server_unregistered");
+        }
+    }
+
+    fn announce(&self, events: Arc<EventSystem>, name: &'static str) {
         let server_uuid = self.uuid.clone();
-        let events = context.events();
         crate::plugin_rt().spawn(async move {
-            if let Err(e) = events.emit_plugin("ds_game_server", "server_registered", &json!({
-                "server_uuid": server_uuid,
-            })).await {
-                error!("start: failed to emit server_registered: {}", e);
+            if let Err(e) = events.emit_plugin("ds_game_server", name, &json!({ "server_uuid": server_uuid })).await {
+                error!("[mesh] failed to emit {}: {}", name, e);
             }
         });
-        true
     }
 
     pub fn update_zones(&self, zones: Vec<Zone>) -> bool {
@@ -360,7 +382,7 @@ impl Server {
     }
 
     /// Takes every zone away and returns the server to the idle pool.
-    pub fn release(&self) {
+    pub fn release(&self, context: &Arc<dyn ServerContext>) {
         *self.zones.write().unwrap() = Vec::new();
         let sent = self.send_zones("release");
         self.managed_objects.lock().unwrap().clear();
@@ -368,6 +390,7 @@ impl Server {
         crate::ownership::release_all(&self.uuid);
         self.transferring_players.lock().unwrap().clear();
         self.set_state(if sent { ServerState::Online } else { ServerState::Offline });
+        self.announce_unregistered(context.events());
     }
 
     /// Messages queued towards the Godot server and not written yet (see `Outbox`):
@@ -1333,6 +1356,44 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Idle servers lost in a rollout must not be announced, a running one once.
+    #[tokio::test]
+    async fn registered_and_unregistered_go_in_pairs() {
+        // Published by on_init in the plugin; leaked, the other tests may share it.
+        crate::PLUGIN_RUNTIME.get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+            Box::leak(Box::new(runtime)).handle().clone()
+        });
+        let events = Arc::new(EventSystem::new());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        for name in ["server_registered", "server_unregistered"] {
+            let tx = tx.clone();
+            events
+                .on_plugin("ds_game_server", name, move |event: serde_json::Value| {
+                    let _ = tx.try_send(format!("{} {}", name, event["server_uuid"].as_str().unwrap_or_default()));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let idle = Server::new("ws://idle:8980".into());
+        let running = Server::new("ws://running:8980".into());
+        let mut next = async || tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+
+        idle.announce_unregistered(events.clone());
+        running.announce_registered(events.clone());
+        assert_eq!(next().await, format!("server_registered {}", running.uuid));
+
+        // Released, then lost: the clones share the state, one event only.
+        running.clone().announce_unregistered(events.clone());
+        assert_eq!(next().await, format!("server_unregistered {}", running.uuid));
+        running.announce_unregistered(events.clone());
+
+        // Back to work: announced again, with nothing emitted in between.
+        running.announce_registered(events.clone());
+        assert_eq!(next().await, format!("server_registered {}", running.uuid));
+    }
 
     #[test]
     fn player_positions_carry_the_clocks_of_the_trip() {

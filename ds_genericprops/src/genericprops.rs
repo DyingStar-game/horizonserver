@@ -259,6 +259,9 @@ mod tests {
 			assert_eq!(def.index.get(key), Some(&3), "{key}");
 		}
 		assert_eq!(def.channel(3).expect("zone 3").distance, 10.0);
+		// A shout has its own, wider one (SayMessage.SHOUT_RANGE_M).
+		assert_eq!((def.index.get("shout"), def.index.get("shout_lang")), (Some(&4), Some(&4)));
+		assert_eq!(def.channel(4).expect("zone 4").distance, 27.0);
 		let mut player = GenericProps::new(player_def(), json!({ "position": { "x": 0.0, "y": 0.0, "z": 0.0 } }), "p1".to_string());
 		let dirty = player.update(json!({ "conversation": "Salut", "conversation_to": "p2" }));
 		assert_eq!(dirty, HashSet::from([3u8]), "a line does not resend the movement channel");

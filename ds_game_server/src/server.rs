@@ -62,6 +62,8 @@ enum GameServerMessage {
     PropPosition(serde_json::Value),
     PropCreate(serde_json::Value),
     PropDelete(serde_json::Value),
+    /// `{players, silenced}`: who of its players may not speak (ds_audio).
+    Silenced(serde_json::Value),
     // Unified property replication for any object (player or prop): the game
     // server now sends a single "props/update_object" event for both.
     ObjectUpdate(serde_json::Value),
@@ -1122,6 +1124,11 @@ impl Server {
                         error!("Failed to emit plugin event to propsplugin: {}", e);
                     }
                 }
+                GameServerMessage::Silenced(report) => {
+                    if let Err(e) = events_processor.emit_plugin("dyingstar_audio", "silenced", &report).await {
+                        error!("Failed to emit the silenced players: {}", e);
+                    }
+                }
                 GameServerMessage::PropDelete(prop_data) => {
                     if let Err(e) = events_processor.emit_plugin("genericprops", "delete_object", &json!({
                         "object_type": prop_data["type"],
@@ -1250,6 +1257,12 @@ impl Server {
                     if !self.enqueue(tx, GameServerMessage::PlayerPositions(position_updates)) {
                         error!("Failed to send position updates to processor of {}", self.server_name);
                     }
+                }
+            }
+            // Who of its players may not speak, as Social told it (ds_audio takes the voice away).
+            ("players", "silenced") => {
+                if !self.enqueue(tx, GameServerMessage::Silenced(value["data"].clone())) {
+                    error!("Failed to send players/silenced to processor of {}", self.server_name);
                 }
             }
             ("props", "interest") | ("props", "fetch") => {

@@ -25,3 +25,5 @@ ds_common = { path = "../ds_common" }
 ds_protocol = { workspace = true }
 # Signs the tokens, nothing more: LiveKit itself (and its libwebrtc) is the client's business.
 livekit-api = { workspace = true }
+# LiveKit's room API, plain HTTP inside the cluster: one call, to take a voice away.
+reqwest = { version = "0.12.23", default-features = false }

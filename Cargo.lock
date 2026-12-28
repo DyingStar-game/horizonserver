@@ -2653,6 +2653,7 @@ dependencies = [
  "futures 0.3.32",
  "horizon_event_system",
  "livekit-api",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing",

@@ -12,6 +12,10 @@
 //! It could not keep that list right: Horizon emits no zone exit to plugins, so nobody was ever taken
 //! off it, and each pair cost up to 20 HTTP calls against a room its players had not joined yet.
 //!
+//! A sanctioned player (a mute, a suspension, a ban: Social says so to the game server at each of its beats)
+//! loses its voice here: a token that cannot publish, and LiveKit told so every few seconds, for the client
+//! that would come back with an older token. It still hears.
+//!
 //! A player's LiveKit identity is its player uuid. Nothing to remember, so nothing to lose: a player
 //! who reconnects before the end of its previous session keeps being heard.
 
@@ -23,6 +27,7 @@ use horizon_event_system::{
 };
 use livekit_api::access_token::{AccessToken, AccessTokenError, VideoGrants};
 use serde_json::json;
+use std::collections::HashSet;
 use std::env;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,11 +43,17 @@ const VOICE_CHANNEL: u64 = 0;
 /// A client that lost its room comes back with the token of its spawn: it has to outlive the session.
 const TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
 
+/// How often LiveKit is told again who may not speak. A silenced client that comes back with an older
+/// token is heard this long at most. Nothing is sent while nobody online is silenced.
+const ENFORCE_EVERY: Duration = Duration::from_secs(5);
+
 /// How clients reach LiveKit, and the key their tokens are signed with.
 #[derive(Clone)]
 struct VoiceConfig {
     /// WebSocket URL sent to the clients (ws:// or wss://).
     public_url: String,
+    /// LiveKit's own API, as reached from here (http://).
+    api_url: String,
     api_key: String,
     api_secret: String,
 }
@@ -52,23 +63,24 @@ impl VoiceConfig {
         let var = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.to_string());
         Self {
             public_url: var("LIVEKIT_URL", "ws://vocal.dyingstar.local"),
+            api_url: var("LIVEKIT_API_URL", "http://livekit:7880"),
             api_key: var("LIVEKIT_API_KEY", "devkey"),
             api_secret: var("LIVEKIT_API_SECRET", "devsecret-replace-me-32-chars-min"),
         }
     }
 
-    /// The message that lets `player_uuid` join the room.
+    /// The message that lets `player_uuid` join the room, to speak in it or only to listen.
     ///
     /// The display name is left out of the token: LiveKit shows it to everyone in the room, which is
     /// everyone in the universe.
-    fn token_message(&self, player_uuid: &str) -> Result<serde_json::Value, AccessTokenError> {
+    fn token_message(&self, player_uuid: &str, can_speak: bool) -> Result<serde_json::Value, AccessTokenError> {
         let token = AccessToken::with_api_key(&self.api_key, &self.api_secret)
             .with_identity(player_uuid)
             .with_ttl(TOKEN_TTL)
             .with_grants(VideoGrants {
                 room_join: true,
                 room: ROOM.to_string(),
-                can_publish: true,
+                can_publish: can_speak,
                 // No can_publish_sources: the game publishes its microphone without naming the source. LiveKit
                 // then refuses the track without a word, and the client's extension aborts the whole game when
                 // it stops waiting for the answer (seen in game, 2026-12-28).
@@ -83,7 +95,24 @@ impl VoiceConfig {
             "livekit_identity": player_uuid,
             "token": token,
             "room": ROOM,
+            // The client must not even try to publish then: see can_publish_sources above.
+            "can_publish": can_speak,
         }))
+    }
+
+    /// LiveKit's call that takes the voice of `player_uuid` away: (url, token, body).
+    fn silence_request(&self, player_uuid: &str) -> Result<(String, String, String), AccessTokenError> {
+        let token = AccessToken::with_api_key(&self.api_key, &self.api_secret)
+            .with_ttl(Duration::from_secs(60))
+            .with_grants(VideoGrants { room_admin: true, room: ROOM.to_string(), ..Default::default() })
+            .to_jwt()?;
+        let body = json!({
+            "room": ROOM,
+            "identity": player_uuid,
+            "permission": { "can_subscribe": true, "can_publish": false, "can_publish_data": false },
+        });
+        let url = format!("{}/twirp/livekit.RoomService/UpdateParticipant", self.api_url.trim_end_matches('/'));
+        Ok((url, token, body.to_string()))
     }
 }
 
@@ -111,6 +140,77 @@ fn voice_pair(event: &serde_json::Value, npcs: &DashSet<String>) -> Option<(Stri
     Some((listener.to_string(), speaker.to_string()))
 }
 
+/// Who is online, and who may not speak. A silenced player who left stays known as such: they come back to
+/// a token that cannot publish, without waiting for the next word of Social.
+#[derive(Default)]
+struct Voices {
+    online: DashSet<String>,
+    silenced: DashSet<String>,
+}
+
+impl Voices {
+    /// Takes in a game server's `{players, silenced}`: all its players, and those of them who may not speak.
+    /// Gives the players for whom that changed, and whether they may speak now.
+    fn learn(&self, report: &serde_json::Value) -> Vec<(String, bool)> {
+        let ids = |key: &str| -> Vec<String> {
+            report[key].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect()
+        };
+        let silenced: HashSet<String> = ids("silenced").into_iter().collect();
+        ids("players")
+            .into_iter()
+            .filter_map(|id| {
+                let mute = silenced.contains(&id);
+                let changed = if mute { self.silenced.insert(id.clone()) } else { self.silenced.remove(&id).is_some() };
+                changed.then_some((id, !mute))
+            })
+            .collect()
+    }
+
+    fn can_speak(&self, player_uuid: &str) -> bool {
+        !self.silenced.contains(player_uuid)
+    }
+
+    fn silenced_online(&self) -> Vec<String> {
+        self.silenced.iter().filter(|id| self.online.contains(id.as_str())).map(|id| id.clone()).collect()
+    }
+}
+
+/// Has LiveKit take the voice of `player_uuid` away, whatever token it came with. True when it did.
+async fn silence(http: &reqwest::Client, config: &VoiceConfig, player_uuid: &str) -> bool {
+    let (url, token, body) = match config.silence_request(player_uuid) {
+        Ok(request) => request,
+        Err(e) => {
+            error!("🔊 DyingstarAudioPlugin: no token to silence {}: {}", player_uuid, e);
+            return false;
+        }
+    };
+    let request = http.post(url).bearer_auth(token).header("Content-Type", "application/json").body(body);
+    match request.send().await {
+        Ok(answer) if answer.status().is_success() => true,
+        // Not in the room (its voice is off, or it is on its way): asked again at the next turn.
+        Ok(answer) if answer.status() == reqwest::StatusCode::NOT_FOUND => false,
+        Ok(answer) => {
+            error!("🔊 DyingstarAudioPlugin: LiveKit would not silence {}: {}", player_uuid, answer.status());
+            false
+        }
+        Err(e) => {
+            error!("🔊 DyingstarAudioPlugin: LiveKit not reached to silence {}: {}", player_uuid, e);
+            false
+        }
+    }
+}
+
+/// Sends its token to one player.
+async fn send_token(events: &EventSystem, config: &VoiceConfig, player_uuid: &str, can_speak: bool) {
+    match config.token_message(player_uuid, can_speak) {
+        Ok(message) => {
+            send(events, player_uuid, server_events::LIVEKIT_TOKEN, &message).await;
+            info!("🔊 DyingstarAudioPlugin: voice token for player {} (may speak: {})", player_uuid, can_speak);
+        }
+        Err(e) => error!("🔊 DyingstarAudioPlugin: no token for player {}: {}", player_uuid, e),
+    }
+}
+
 /// Sends `message` to one player, logging what goes wrong.
 async fn send(events: &EventSystem, player_uuid: &str, name: &str, message: &serde_json::Value) {
     let Ok(player_id) = PlayerId::from_str(player_uuid) else {
@@ -128,6 +228,7 @@ pub struct DyingstarAudioPlugin {
     config: VoiceConfig,
     /// Players flagged `is_npc` at new_player: bots have no voice, so no token and no subscription.
     npcs: Arc<DashSet<String>>,
+    voices: Arc<Voices>,
     /// Dedicated runtime for plugin async work (bridges cross-DLL runtime boundary)
     runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -142,6 +243,7 @@ impl DyingstarAudioPlugin {
         Self {
             config: VoiceConfig::from_env(),
             npcs: Arc::new(DashSet::new()),
+            voices: Arc::new(Voices::default()),
             runtime: Arc::new(runtime),
         }
     }
@@ -191,6 +293,7 @@ impl SimplePlugin for DyingstarAudioPlugin {
         let tasks_new = tasks.clone();
         let events_new = Arc::clone(&events);
         let npcs_new = Arc::clone(&self.npcs);
+        let voices_new = Arc::clone(&self.voices);
         let config = self.config.clone();
         events
             .on_plugin("plugingameserver", "new_player", move |event: serde_json::Value| {
@@ -201,21 +304,47 @@ impl SimplePlugin for DyingstarAudioPlugin {
                     npcs_new.insert(player_uuid);
                     return Ok(());
                 }
+                voices_new.online.insert(player_uuid.clone());
+                let can_speak = voices_new.can_speak(&player_uuid);
                 let config = config.clone();
                 let events = Arc::clone(&events_new);
-                tasks_new.spawn(async move {
-                    match config.token_message(&player_uuid) {
-                        Ok(message) => {
-                            send(&events, &player_uuid, server_events::LIVEKIT_TOKEN, &message).await;
-                            info!("🔊 DyingstarAudioPlugin: voice token for player {}", player_uuid);
-                        }
-                        Err(e) => error!("🔊 DyingstarAudioPlugin: no token for player {}: {}", player_uuid, e),
-                    }
-                });
+                tasks_new.spawn(async move { send_token(&events, &config, &player_uuid, can_speak).await });
                 Ok(())
             })
             .await
             .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+
+        // Another token for those Social silenced, or gave their voice back: the client joins again with it.
+        let tasks_silenced = tasks.clone();
+        let events_silenced = Arc::clone(&events);
+        let voices_silenced = Arc::clone(&self.voices);
+        let config = self.config.clone();
+        events
+            .on_plugin("dyingstar_audio", "silenced", move |report: serde_json::Value| {
+                for (player_uuid, can_speak) in voices_silenced.learn(&report) {
+                    let config = config.clone();
+                    let events = Arc::clone(&events_silenced);
+                    tasks_silenced.spawn(async move { send_token(&events, &config, &player_uuid, can_speak).await });
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+
+        // And LiveKit told so, again and again: an older token lets its holder speak until it is.
+        let voices_enforced = Arc::clone(&self.voices);
+        let config = self.config.clone();
+        tasks.spawn(async move {
+            let http = reqwest::Client::builder().timeout(ENFORCE_EVERY).build().unwrap_or_default();
+            let mut turn = tokio::time::interval(ENFORCE_EVERY);
+            turn.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                turn.tick().await;
+                for player_uuid in voices_enforced.silenced_online() {
+                    silence(&http, &config, &player_uuid).await;
+                }
+            }
+        });
 
         let events_enter = Arc::clone(&events);
         let npcs_enter = Arc::clone(&self.npcs);
@@ -234,10 +363,12 @@ impl SimplePlugin for DyingstarAudioPlugin {
             .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
         let npcs_quit = Arc::clone(&self.npcs);
+        let voices_quit = Arc::clone(&self.voices);
         events
             .on_plugin("gameserverplugin", "player_quit", move |event: serde_json::Value| {
                 if let Some(player_uuid) = event["item"]["object_uuid"].as_str() {
                     npcs_quit.remove(player_uuid);
+                    voices_quit.online.remove(player_uuid);
                 }
                 Ok(())
             })
@@ -303,14 +434,63 @@ mod tests {
         assert_eq!(voice_pair(&entered(BOB, ALICE, "player", 0), &npcs), None);
     }
 
-    #[test]
-    fn the_token_joins_as_the_player_and_hides_its_name() {
-        let config = VoiceConfig {
+    fn config() -> VoiceConfig {
+        VoiceConfig {
             public_url: "ws://voice".into(),
+            api_url: "http://livekit:7880/".into(),
             api_key: "key".into(),
             api_secret: "a-secret-of-at-least-32-characters".into(),
-        };
-        let message = config.token_message(ALICE).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_silenced_player_is_told_once_and_when_it_is_over() {
+        let voices = Voices::default();
+        voices.online.insert(ALICE.to_string());
+        let muted = json!({"players": [ALICE, BOB], "silenced": [ALICE]});
+        assert_eq!(voices.learn(&muted), vec![(ALICE.to_string(), false)]);
+        assert!(voices.learn(&muted).is_empty(), "the same at the next beat: nothing new");
+        assert!(!voices.can_speak(ALICE));
+        assert!(voices.can_speak(BOB));
+        assert_eq!(voices.silenced_online(), vec![ALICE.to_string()]);
+        // Another server's players say nothing of ours.
+        assert!(voices.learn(&json!({"players": [BOB], "silenced": []})).is_empty());
+        assert!(!voices.can_speak(ALICE));
+        assert_eq!(voices.learn(&json!({"players": [ALICE], "silenced": []})), vec![(ALICE.to_string(), true)]);
+        assert!(voices.can_speak(ALICE));
+        assert!(voices.learn(&json!("nonsense")).is_empty());
+    }
+
+    #[test]
+    fn a_silenced_player_who_left_comes_back_silenced() {
+        let voices = Voices::default();
+        voices.online.insert(ALICE.to_string());
+        voices.learn(&json!({"players": [ALICE], "silenced": [ALICE]}));
+        voices.online.remove(ALICE);
+        assert!(voices.silenced_online().is_empty(), "nothing asked of LiveKit meanwhile");
+        assert!(!voices.can_speak(ALICE));
+    }
+
+    #[test]
+    fn a_silenced_token_listens_only() {
+        let config = config();
+        let message = config.token_message(ALICE, false).unwrap();
+        assert_eq!(message["can_publish"], false);
+        let verifier = TokenVerifier::with_api_key(&config.api_key, &config.api_secret);
+        let claims = verifier.verify(message["token"].as_str().unwrap()).unwrap();
+        assert!(claims.video.room_join && claims.video.can_subscribe && !claims.video.can_publish);
+        let (url, token, body) = config.silence_request(ALICE).unwrap();
+        assert_eq!(url, "http://livekit:7880/twirp/livekit.RoomService/UpdateParticipant");
+        assert!(verifier.verify(&token).unwrap().video.room_admin);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((&body["identity"], &body["permission"]["can_publish"]), (&json!(ALICE), &json!(false)));
+    }
+
+    #[test]
+    fn the_token_joins_as_the_player_and_hides_its_name() {
+        let config = config();
+        let message = config.token_message(ALICE, true).unwrap();
+        assert_eq!(message["can_publish"], true);
         assert_eq!(message["livekit_url"], "ws://voice");
         let claims = TokenVerifier::with_api_key(&config.api_key, &config.api_secret)
             .verify(message["token"].as_str().unwrap())

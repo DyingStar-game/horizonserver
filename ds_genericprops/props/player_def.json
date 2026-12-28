@@ -26,6 +26,7 @@
 				"tools",
 				"head",
 				"head_yaw",
+				"voice_reach",
 				"stance",
 				"floating",
 				"thrusting",

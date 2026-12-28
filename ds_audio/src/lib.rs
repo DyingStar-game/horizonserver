@@ -69,7 +69,9 @@ impl VoiceConfig {
                 room_join: true,
                 room: ROOM.to_string(),
                 can_publish: true,
-                can_publish_sources: vec!["microphone".to_string()],
+                // No can_publish_sources: the game publishes its microphone without naming the source. LiveKit
+                // then refuses the track without a word, and the client's extension aborts the whole game when
+                // it stops waiting for the answer (seen in game, 2026-12-28).
                 can_subscribe: true,
                 can_publish_data: false,
                 ..Default::default()
@@ -317,6 +319,6 @@ mod tests {
         assert_eq!(claims.name, "");
         assert!(claims.video.room_join);
         assert_eq!(claims.video.room, ROOM);
-        assert_eq!(claims.video.can_publish_sources, vec!["microphone".to_string()]);
+        assert!(claims.video.can_publish_sources.is_empty(), "a named source would refuse the game's microphone");
     }
 }

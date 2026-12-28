@@ -85,7 +85,8 @@ impl VoiceConfig {
                 // then refuses the track without a word, and the client's extension aborts the whole game when
                 // it stops waiting for the answer (seen in game, 2026-12-28).
                 can_subscribe: true,
-                can_publish_data: false,
+                // The words that open and close a radio channel, sent to the players on it.
+                can_publish_data: can_speak,
                 ..Default::default()
             })
             .to_jwt()?;

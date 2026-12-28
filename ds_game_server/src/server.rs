@@ -62,6 +62,8 @@ enum GameServerMessage {
     PropPosition(serde_json::Value),
     PropCreate(serde_json::Value),
     PropDelete(serde_json::Value),
+    /// `[{playerId, type, reason, expiresAt}]`: who of its players may not play (ds_player_authentication).
+    Barred(serde_json::Value),
     /// `{players, silenced}`: who of its players may not speak (ds_audio).
     Silenced(serde_json::Value),
     // Unified property replication for any object (player or prop): the game
@@ -1124,6 +1126,11 @@ impl Server {
                         error!("Failed to emit plugin event to propsplugin: {}", e);
                     }
                 }
+                GameServerMessage::Barred(barred) => {
+                    if let Err(e) = events_processor.emit_plugin("ds_player_authentication", "barred", &barred).await {
+                        error!("Failed to emit the barred players: {}", e);
+                    }
+                }
                 GameServerMessage::Silenced(report) => {
                     if let Err(e) = events_processor.emit_plugin("dyingstar_audio", "silenced", &report).await {
                         error!("Failed to emit the silenced players: {}", e);
@@ -1259,7 +1266,12 @@ impl Server {
                     }
                 }
             }
-            // Who of its players may not speak, as Social told it (ds_audio takes the voice away).
+            // Who of its players may not play, or not speak, as Social told it.
+            ("players", "barred") => {
+                if !self.enqueue(tx, GameServerMessage::Barred(value["data"].clone())) {
+                    error!("Failed to send players/barred to processor of {}", self.server_name);
+                }
+            }
             ("players", "silenced") => {
                 if !self.enqueue(tx, GameServerMessage::Silenced(value["data"].clone())) {
                     error!("Failed to send players/silenced to processor of {}", self.server_name);

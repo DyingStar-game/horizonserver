@@ -1106,13 +1106,7 @@ impl ServerManager {
         let was_running = !zones.is_empty();
         warn!("[mesh] server {} ({}) went offline, zones=[{}]", server.server_name, uuid, zones_label(&zones));
 
-        let events = context.events();
-        let server_uuid = uuid.clone();
-        crate::plugin_rt().spawn(async move {
-            if let Err(e) = events.emit_plugin("ds_game_server", "server_unregistered", &json!({ "server_uuid": server_uuid })).await {
-                error!("[mesh] failed to emit server_unregistered: {}", e);
-            }
-        });
+        server.announce_unregistered(context.events());
 
         // Its split records are void: the pair cannot be merged any more.
         self.split_history.retain(|r| r.parent_uuid != uuid && r.child_uuid != uuid);
@@ -1196,7 +1190,7 @@ impl ServerManager {
             // Back in the pool: keep it warm with the planets. A server declared
             // dead may only have been frozen: it still simulates the zones it had
             // (and their players, now owned by someone else) until told otherwise.
-            server.release();
+            server.release(context);
             self.queue.push_back(MeshOp::Reseed { server });
         }
     }
@@ -1850,7 +1844,7 @@ impl MeshWorker {
             if !child.start((*give).clone(), self.context.clone()) {
                 error!("[mesh] split aborted: could not start {}", child.server_name);
                 for (started, _) in &used[..i] {
-                    started.release();
+                    started.release(&self.context);
                     result.released.push(started.uuid.clone());
                 }
                 return result;
@@ -1883,7 +1877,7 @@ impl MeshWorker {
         if !parent.update_zones(plan.keep.clone()) {
             error!("[mesh] split aborted: could not send the new zones to {}; releasing the children", parent.server_name);
             for (child, _) in &used {
-                child.release();
+                child.release(&self.context);
                 result.released.push(child.uuid.clone());
             }
             return result;
@@ -1976,7 +1970,7 @@ impl MeshWorker {
         if let Err(e) = handle_freeze_object(&to_freeze, released, &[]) {
             error!("[mesh] freeze on {} failed: {}", released.server_name, e);
         }
-        released.release();
+        released.release(&self.context);
         info!("[mesh] merged: {} back in the pool ({:?})", released.server_name, released.state());
         result.released.push(released.uuid.clone());
         result.outcome = OpOutcome::Merged(record);

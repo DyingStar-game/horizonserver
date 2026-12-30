@@ -199,9 +199,13 @@ pub fn prop_state(data: &serde_json::Value) -> ds_protocol::PropState {
 mod tests {
 	use super::*;
 
+	fn def_of(name: &str) -> ObjectDefinition {
+		let path = format!("{}/props/{}_def.json", env!("CARGO_MANIFEST_DIR"), name);
+		ObjectDefinition::new(name.to_string(), serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap())
+	}
+
 	fn player_def() -> ObjectDefinition {
-		let path = format!("{}/props/player_def.json", env!("CARGO_MANIFEST_DIR"));
-		ObjectDefinition::new("player".to_string(), serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap())
+		def_of("player")
 	}
 
 	/// A player's look (the game's CharacterAppearance string) rides a slow channel of its own: it
@@ -257,5 +261,16 @@ mod tests {
 		assert_eq!(dirty, HashSet::from([2u8]), "the hands do not resend the movement channel");
 		let dirty = player.update(json!({ "head": 0.3 }));
 		assert_eq!(dirty, HashSet::from([0u8]), "and the head does not resend the hands");
+	}
+
+	/// A vehicle's damage (the game's VehicleDamage: about 2 KB once its body is crushed) rides a channel
+	/// of its own: a wreck is seen when it happens, and a bump or the odometer does not send it again.
+	#[test]
+	fn a_vehicles_damage_dirties_its_own_zone_alone() {
+		let mut truck = GenericProps::new(def_of("vehicle"), json!({ "position": { "x": 0.0, "y": 0.0, "z": 0.0 } }), "v1".to_string());
+		let dirty = truck.update(json!({ "damage": { "v": 5 } }));
+		assert_eq!(dirty, HashSet::from([3u8]), "nothing else is resent for a blow");
+		let dirty = truck.update(json!({ "odometer_km": 12.5, "suspension_shocks": [[1, 40]], "impacts": [1.0] }));
+		assert_eq!(dirty, HashSet::from([1u8, 2u8]), "and nothing else resends the damage");
 	}
 }

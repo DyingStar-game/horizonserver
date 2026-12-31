@@ -254,6 +254,23 @@ mod tests {
 		assert_eq!(tiers, vec![(15.0, 20.0), (40.0, 8.0)], "the last tier is the whole audience");
 	}
 
+	/// What a player or an NPC says rides a channel of its own, no farther than a voice carries (8 m,
+	/// the game's SayMessage.RANGE_M, and a step more): it went out to 200 m with every movement.
+	#[test]
+	fn speech_reaches_no_farther_than_a_voice() {
+		let def = player_def();
+		for key in ["conversation", "conversation_lang", "conversation_to", "say_rejected"] {
+			assert_eq!(def.index.get(key), Some(&3), "{key}");
+		}
+		assert_eq!(def.channel(3).expect("zone 3").distance, 10.0);
+		// A shout has its own, wider one (SayMessage.SHOUT_RANGE_M).
+		assert_eq!((def.index.get("shout"), def.index.get("shout_lang")), (Some(&4), Some(&4)));
+		assert_eq!(def.channel(4).expect("zone 4").distance, 27.0);
+		let mut player = GenericProps::new(player_def(), json!({ "position": { "x": 0.0, "y": 0.0, "z": 0.0 } }), "p1".to_string());
+		let dirty = player.update(json!({ "conversation": "Salut", "conversation_to": "p2" }));
+		assert_eq!(dirty, HashSet::from([3u8]), "a line does not resend the movement channel");
+	}
+
 	#[test]
 	fn new_hands_dirty_zone_2_alone() {
 		let mut player = GenericProps::new(player_def(), json!({ "position": { "x": 0.0, "y": 0.0, "z": 0.0 } }), "p1".to_string());

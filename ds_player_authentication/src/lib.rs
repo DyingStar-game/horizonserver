@@ -117,6 +117,14 @@ impl SimplePlugin for DsPlayerAuthenticationPlugin {
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
         
+        let rt_barred = self.runtime.handle().clone();
+        let events_barred = events.clone();
+        events.on_plugin("ds_player_authentication", "barred", move |barred: serde_json::Value| {
+            rt_barred.spawn(barred::put_out(events_barred.clone(), barred));
+            Ok(())
+        }).await
+        .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+
         events.on_plugin("ds_game_server", "server_registered", move |event: serde_json::Value| {
             debug!("plugin auth: Receive server_registered message {:?}", event);
             server_state_ok_ready.store(true, Ordering::Relaxed);

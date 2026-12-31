@@ -6,7 +6,7 @@ FROM rust:1.94.1-bookworm AS builder
 
 WORKDIR /build
 
-# Copy root workspace definition (lock pins a compatible libwebrtc/webrtc-sys pair)
+# Copy root workspace definition (the lock pins the plugins and the server to the same crate versions)
 COPY Cargo.toml .
 COPY Cargo.lock .
 

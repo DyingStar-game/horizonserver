@@ -1,96 +1,269 @@
+//! Proximity voice: gives every player a LiveKit token, and tells each client whose voice it may hear.
+//!
+//! The division of labour is deliberate:
+//!
+//! - this plugin only says WHO: a token when a player spawns, one `livekit_subscribe` per player that
+//!   comes into its GORC zone;
+//! - the client decides WHEN: it subscribes while the speaker's body is in its world and in hearing
+//!   range, and lets go when the body leaves (`gorc_zone_exit` on its side). It already knows both,
+//!   and it alone knows when its room and the speaker's track exist.
+//!
+//! The plugin used to call LiveKit's RoomService as well, keeping its own list of who was near whom.
+//! It could not keep that list right: Horizon emits no zone exit to plugins, so nobody was ever taken
+//! off it, and each pair cost up to 20 HTTP calls against a room its players had not joined yet.
+//!
+//! A sanctioned player (a mute, a suspension, a ban: Social says so to the game server at each of its beats)
+//! loses its voice here: a token that cannot publish, and LiveKit told so every few seconds, for the client
+//! that would come back with an older token. It still hears.
+//!
+//! A player's LiveKit identity is its player uuid. Nothing to remember, so nothing to lose: a player
+//! who reconnects before the end of its previous session keeps being heard.
+
 use async_trait::async_trait;
+use dashmap::DashSet;
 use ds_protocol::messages::server_events;
 use horizon_event_system::{
-    create_simple_plugin, EventSystem, LogLevel, PlayerId, PluginError, ServerContext,
-    SimplePlugin,
+    create_simple_plugin, EventSystem, LogLevel, PlayerId, PluginError, ServerContext, SimplePlugin,
 };
-use livekit_api::access_token::{AccessToken, VideoGrants};
-use livekit_api::services::room::{CreateRoomOptions, RoomClient};
+use livekit_api::access_token::{AccessToken, AccessTokenError, VideoGrants};
 use serde_json::json;
-use dashmap::{DashMap, DashSet};
+use std::collections::HashSet;
 use std::env;
 use std::sync::Arc;
-use std::sync::Mutex;
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use std::time::Duration;
+use tracing::{debug, error, info};
 
-mod livekit;
-mod zone;
+/// The one LiveKit room: who hears whom is decided track by track, not by room.
+const ROOM: &str = "universe";
 
-use crate::livekit::LiveKitRoom;
-use crate::zone::ProximityManager;
+/// Only this channel of a player's object brings voice. Horizon announces every channel a player
+/// enters (movement, appearance, VR hands): reacting to each would send the same message three times.
+const VOICE_CHANNEL: u64 = 0;
+
+/// A client that lost its room comes back with the token of its spawn: it has to outlive the session.
+const TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// How often LiveKit is told again who may not speak. A silenced client that comes back with an older
+/// token is heard this long at most. Nothing is sent while nobody online is silenced.
+const ENFORCE_EVERY: Duration = Duration::from_secs(5);
+
+/// How clients reach LiveKit, and the key their tokens are signed with.
+#[derive(Clone)]
+struct VoiceConfig {
+    /// WebSocket URL sent to the clients (ws:// or wss://).
+    public_url: String,
+    /// LiveKit's own API, as reached from here (http://).
+    api_url: String,
+    api_key: String,
+    api_secret: String,
+}
+
+impl VoiceConfig {
+    fn from_env() -> Self {
+        let var = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.to_string());
+        Self {
+            public_url: var("LIVEKIT_URL", "ws://vocal.dyingstar.local"),
+            api_url: var("LIVEKIT_API_URL", "http://livekit:7880"),
+            api_key: var("LIVEKIT_API_KEY", "devkey"),
+            api_secret: var("LIVEKIT_API_SECRET", "devsecret-replace-me-32-chars-min"),
+        }
+    }
+
+    /// The message that lets `player_uuid` join the room, to speak in it or only to listen.
+    ///
+    /// The display name is left out of the token: LiveKit shows it to everyone in the room, which is
+    /// everyone in the universe.
+    fn token_message(&self, player_uuid: &str, can_speak: bool) -> Result<serde_json::Value, AccessTokenError> {
+        let token = AccessToken::with_api_key(&self.api_key, &self.api_secret)
+            .with_identity(player_uuid)
+            .with_ttl(TOKEN_TTL)
+            .with_grants(VideoGrants {
+                room_join: true,
+                room: ROOM.to_string(),
+                can_publish: can_speak,
+                // No can_publish_sources: the game publishes its microphone without naming the source. LiveKit
+                // then refuses the track without a word, and the client's extension aborts the whole game when
+                // it stops waiting for the answer (seen in game, 2026-12-28).
+                can_subscribe: true,
+                // The words that open and close a radio channel, sent to the players on it.
+                can_publish_data: can_speak,
+                ..Default::default()
+            })
+            .to_jwt()?;
+        Ok(json!({
+            "event_type": "livekit_token",
+            "livekit_url": self.public_url,
+            "livekit_identity": player_uuid,
+            "token": token,
+            "room": ROOM,
+            // The client must not even try to publish then: see can_publish_sources above.
+            "can_publish": can_speak,
+        }))
+    }
+
+    /// LiveKit's call that takes the voice of `player_uuid` away: (url, token, body).
+    fn silence_request(&self, player_uuid: &str) -> Result<(String, String, String), AccessTokenError> {
+        let token = AccessToken::with_api_key(&self.api_key, &self.api_secret)
+            .with_ttl(Duration::from_secs(60))
+            .with_grants(VideoGrants { room_admin: true, room: ROOM.to_string(), ..Default::default() })
+            .to_jwt()?;
+        let body = json!({
+            "room": ROOM,
+            "identity": player_uuid,
+            "permission": { "can_subscribe": true, "can_publish": false, "can_publish_data": false },
+        });
+        let url = format!("{}/twirp/livekit.RoomService/UpdateParticipant", self.api_url.trim_end_matches('/'));
+        Ok((url, token, body.to_string()))
+    }
+}
+
+/// The message telling a client it may hear `speaker_uuid`. `player_id` is the SPEAKER's: the client
+/// plays the voice on that player's body.
+fn subscribe_message(speaker_uuid: &str) -> serde_json::Value {
+    json!({
+        "event_type": "livekit_subscribe",
+        "participant_uuid": speaker_uuid,
+        "player_id": speaker_uuid,
+    })
+}
+
+/// The (listener, speaker) of a `gorc_zone_entered` event, or None when it brings no voice.
+/// One direction only: Horizon emits the other one when the speaker enters the listener's zone.
+fn voice_pair(event: &serde_json::Value, npcs: &DashSet<String>) -> Option<(String, String)> {
+    if event["object_type"].as_str() != Some("player") || event["channel"].as_u64() != Some(VOICE_CHANNEL) {
+        return None;
+    }
+    let listener = event["player_id"].as_str()?;
+    let speaker = event["object_id"].as_str()?;
+    if listener == speaker || npcs.contains(listener) || npcs.contains(speaker) {
+        return None;
+    }
+    Some((listener.to_string(), speaker.to_string()))
+}
+
+/// Who is online, and who may not speak. A silenced player who left stays known as such: they come back to
+/// a token that cannot publish, without waiting for the next word of Social.
+#[derive(Default)]
+struct Voices {
+    online: DashSet<String>,
+    silenced: DashSet<String>,
+}
+
+impl Voices {
+    /// Takes in a game server's `{players, silenced}`: all its players, and those of them who may not speak.
+    /// Gives the players for whom that changed, and whether they may speak now.
+    fn learn(&self, report: &serde_json::Value) -> Vec<(String, bool)> {
+        let ids = |key: &str| -> Vec<String> {
+            report[key].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect()
+        };
+        let silenced: HashSet<String> = ids("silenced").into_iter().collect();
+        ids("players")
+            .into_iter()
+            .filter_map(|id| {
+                let mute = silenced.contains(&id);
+                let changed = if mute { self.silenced.insert(id.clone()) } else { self.silenced.remove(&id).is_some() };
+                changed.then_some((id, !mute))
+            })
+            .collect()
+    }
+
+    fn can_speak(&self, player_uuid: &str) -> bool {
+        !self.silenced.contains(player_uuid)
+    }
+
+    fn silenced_online(&self) -> Vec<String> {
+        self.silenced.iter().filter(|id| self.online.contains(id.as_str())).map(|id| id.clone()).collect()
+    }
+}
+
+/// Has LiveKit take the voice of `player_uuid` away, whatever token it came with. True when it did.
+async fn silence(http: &reqwest::Client, config: &VoiceConfig, player_uuid: &str) -> bool {
+    let (url, token, body) = match config.silence_request(player_uuid) {
+        Ok(request) => request,
+        Err(e) => {
+            error!("🔊 DyingstarAudioPlugin: no token to silence {}: {}", player_uuid, e);
+            return false;
+        }
+    };
+    let request = http.post(url).bearer_auth(token).header("Content-Type", "application/json").body(body);
+    match request.send().await {
+        Ok(answer) if answer.status().is_success() => true,
+        // Not in the room (its voice is off, or it is on its way): asked again at the next turn.
+        Ok(answer) if answer.status() == reqwest::StatusCode::NOT_FOUND => false,
+        Ok(answer) => {
+            error!("🔊 DyingstarAudioPlugin: LiveKit would not silence {}: {}", player_uuid, answer.status());
+            false
+        }
+        Err(e) => {
+            error!("🔊 DyingstarAudioPlugin: LiveKit not reached to silence {}: {}", player_uuid, e);
+            false
+        }
+    }
+}
+
+/// Sends its token to one player.
+async fn send_token(events: &EventSystem, config: &VoiceConfig, player_uuid: &str, can_speak: bool) {
+    match config.token_message(player_uuid, can_speak) {
+        Ok(message) => {
+            send(events, player_uuid, server_events::LIVEKIT_TOKEN, &message).await;
+            info!("🔊 DyingstarAudioPlugin: voice token for player {} (may speak: {})", player_uuid, can_speak);
+        }
+        Err(e) => error!("🔊 DyingstarAudioPlugin: no token for player {}: {}", player_uuid, e),
+    }
+}
+
+/// Sends `message` to one player, logging what goes wrong.
+async fn send(events: &EventSystem, player_uuid: &str, name: &str, message: &serde_json::Value) {
+    let Ok(player_id) = PlayerId::from_str(player_uuid) else {
+        error!("🔊 DyingstarAudioPlugin: invalid player uuid {}", player_uuid);
+        return;
+    };
+    match ds_common::client::send_message(events, player_id, name, message).await {
+        Ok(()) => debug!("🔊 DyingstarAudioPlugin: sent {} to {}", name, player_uuid),
+        Err(e) => error!("🔊 DyingstarAudioPlugin: failed to send {} to {}: {}", name, player_uuid, e),
+    }
+}
 
 /// DyingstarAudio Plugin
 pub struct DyingstarAudioPlugin {
-    name: String,
-    /// Internal HTTP URL for the LiveKit server API (http:// or https://)
-    /// Only used in on_init, so a plain String is fine.
-    livekit_api_url: String,
-    /// Public WebSocket URL sent to game clients (ws:// or wss://).
-    /// Shared via Arc<Mutex> because register_handlers captures it before on_init sets it.
-    livekit_public_url: Arc<Mutex<String>>,
-    /// Shared via Arc<Mutex> for the same reason as livekit_public_url.
-    api_key: Arc<Mutex<String>>,
-    api_secret: Arc<Mutex<String>>,
-    manager: Arc<ProximityManager>,
-    /// Maps game player_id → server-generated LiveKit identity UUID.
-    /// DashMap is internally sharded — no outer Mutex needed.
-    player_to_livekit: Arc<DashMap<String, String>>,
-    /// Players flagged `is_npc` at new_player: bots never join LiveKit, so they get
-    /// no token and no subscription. Without this, N NPCs in one building cost
-    /// N² subscribe attempts of 10 LiveKit calls each, all failing.
+    config: VoiceConfig,
+    /// Players flagged `is_npc` at new_player: bots have no voice, so no token and no subscription.
     npcs: Arc<DashSet<String>>,
+    voices: Arc<Voices>,
     /// Dedicated runtime for plugin async work (bridges cross-DLL runtime boundary)
     runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl DyingstarAudioPlugin {
     pub fn new() -> Self {
-        info!("🔧 DyingstarAudioPlugin: Creating new instance");
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("failed to build DyingstarAudioPlugin runtime"),
-        );
-
-        let public_url = env::var("LIVEKIT_URL")
-            .unwrap_or_else(|_| "ws://192.168.49.2:30188".to_string());
-        let api_url = env::var("LIVEKIT_API_URL")
-            .unwrap_or_else(|_| "http://livekit:7880".to_string());
-        let api_key = env::var("LIVEKIT_API_KEY")
-            .unwrap_or_else(|_| "devkey".to_string());
-        let api_secret = env::var("LIVEKIT_API_SECRET")
-            .unwrap_or_else(|_| "devsecret-replace-me-32-chars-min".to_string());
-
-        let lk = Arc::new(
-            LiveKitRoom::new(&api_url, &api_key, &api_secret, "universe")
-                .expect("failed to create LiveKitRoom"),
-        );
-        let manager = Arc::new(ProximityManager::new(lk));
-
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to build DyingstarAudioPlugin runtime");
         Self {
-            name: "dyingstar_audio".to_string(),
-            livekit_api_url: api_url,
-            livekit_public_url: Arc::new(Mutex::new(public_url)),
-            api_key: Arc::new(Mutex::new(api_key)),
-            api_secret: Arc::new(Mutex::new(api_secret)),
-            manager,
-            player_to_livekit: Arc::new(DashMap::new()),
+            config: VoiceConfig::from_env(),
             npcs: Arc::new(DashSet::new()),
-            runtime,
+            voices: Arc::new(Voices::default()),
+            runtime: Arc::new(runtime),
         }
+    }
+}
+
+impl Default for DyingstarAudioPlugin {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 #[async_trait]
 impl SimplePlugin for DyingstarAudioPlugin {
     fn name(&self) -> &str {
-        &self.name
+        "dyingstar_audio"
     }
 
     fn version(&self) -> &str {
-        "1.0.0"
+        "1.1.0"
     }
 
     async fn register_handlers(
@@ -98,12 +271,6 @@ impl SimplePlugin for DyingstarAudioPlugin {
         events: Arc<EventSystem>,
         _context: Arc<dyn ServerContext>,
     ) -> Result<(), PluginError> {
-        info!("🔧 DyingstarAudioPlugin: Registering event handlers...");
-
-        // Clone the Arcs — the closures will lock them at call time, after on_init has set values.
-        let api_key = Arc::clone(&self.api_key);
-        let api_secret = Arc::clone(&self.api_secret);
-        let livekit_public_url = Arc::clone(&self.livekit_public_url);
         // NEVER spawn on `context.tokio_handle()` from a plugin handler.
         //
         // That Handle points at the HOST binary's tokio runtime, but the code calling
@@ -122,271 +289,73 @@ impl SimplePlugin for DyingstarAudioPlugin {
         // Handle::bind_new_task -> OwnedTasks::bind_inner -> RawMutex::lock_slow.
         //
         // The plugin-owned runtime below is the only safe target for every spawn.
-        let tokio_handle = self.runtime.handle().clone();
-        let tokio_handle_enter = tokio_handle.clone();
-        let tokio_handle_exit = tokio_handle.clone();
-        let events_send = events.clone(); // used to get the real ClientResponseSender at call time
-        let events_send_enter = events.clone();
-        let events_send_exit = events.clone();
-        // Use the plugin's own runtime for livekit HTTP calls — avoids cross-DLL
-        // "no reactor running" panic when hyper resolves DNS on a foreign tokio binary.
-        let runtime_enter = Arc::clone(&self.runtime);
-        let runtime_exit = Arc::clone(&self.runtime);
-        let runtime_quit = Arc::clone(&self.runtime);
-        let player_to_livekit_update = Arc::clone(&self.player_to_livekit);
-        let player_to_livekit_new = Arc::clone(&self.player_to_livekit);
-        let player_to_livekit_enter = Arc::clone(&self.player_to_livekit);
-        let player_to_livekit_exit = Arc::clone(&self.player_to_livekit);
-        let player_to_livekit_quit = Arc::clone(&self.player_to_livekit);
-        let npcs_new = Arc::clone(&self.npcs);
-        let npcs_enter = Arc::clone(&self.npcs);
-        let npcs_exit = Arc::clone(&self.npcs);
-        let npcs_quit = Arc::clone(&self.npcs);
+        let tasks = self.runtime.handle().clone();
 
-        // Pre-register the livekit_uuid as soon as the real player_id is assigned
-        // (update_player_id fires before gorc_zone_entered, eliminating the race).
+        let tasks_new = tasks.clone();
+        let events_new = Arc::clone(&events);
+        let npcs_new = Arc::clone(&self.npcs);
+        let voices_new = Arc::clone(&self.voices);
+        let config = self.config.clone();
         events
-            .on_core("update_player_id", move |event: serde_json::Value| {
-                let new_player_id = event["new_player_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                if new_player_id.is_empty() {
+            .on_plugin("plugingameserver", "new_player", move |event: serde_json::Value| {
+                let Some(player_uuid) = event["object_uuid"].as_str().map(str::to_string) else {
+                    return Ok(());
+                };
+                if event["object_data"]["is_npc"].as_bool().unwrap_or(false) {
+                    npcs_new.insert(player_uuid);
                     return Ok(());
                 }
-                // Only insert if not already present (new_player may also insert later).
-                player_to_livekit_update
-                    .entry(new_player_id.clone())
-                    .or_insert_with(|| {
-                        let livekit_uuid = Uuid::new_v4().to_string();
-                        info!(
-                            "🔊 DyingstarAudioPlugin: update_player_id pre-registered player_id={} livekit_uuid={}",
-                            new_player_id, livekit_uuid
-                        );
-                        livekit_uuid
-                    });
+                voices_new.online.insert(player_uuid.clone());
+                let can_speak = voices_new.can_speak(&player_uuid);
+                let config = config.clone();
+                let events = Arc::clone(&events_new);
+                tasks_new.spawn(async move { send_token(&events, &config, &player_uuid, can_speak).await });
                 Ok(())
             })
             .await
             .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
+        // Another token for those Social silenced, or gave their voice back: the client joins again with it.
+        let tasks_silenced = tasks.clone();
+        let events_silenced = Arc::clone(&events);
+        let voices_silenced = Arc::clone(&self.voices);
+        let config = self.config.clone();
         events
-            .on_plugin(
-                "plugingameserver",
-                "new_player",
-                move |event: serde_json::Value| {
-                    let player_uuid = event["object_uuid"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
-                    let player_name = event["object_data"]["name"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
-
-                    if event["object_data"]["is_npc"].as_bool().unwrap_or(false) {
-                        // Pre-registered by update_player_id like any client: undo it.
-                        npcs_new.insert(player_uuid.clone());
-                        player_to_livekit_new.remove(&player_uuid);
-                        debug!("🔊 DyingstarAudioPlugin: new_player {} is an NPC, no LiveKit", player_uuid);
-                        return Ok(());
-                    }
-
-                    // Ensure uuid is in the map (may already be set by update_player_id handler).
-                    let livekit_uuid = player_to_livekit_new
-                        .entry(player_uuid.clone())
-                        .or_insert_with(|| {
-                            let uuid = Uuid::new_v4().to_string();
-                            info!(
-                                "🔊 DyingstarAudioPlugin: new_player (late) player_uuid={} livekit_uuid={}",
-                                player_uuid, uuid
-                            );
-                            uuid
-                        })
-                        .clone();
-                    info!(
-                        "🔊 DyingstarAudioPlugin: new_player player_uuid={} livekit_uuid={}",
-                        player_uuid, livekit_uuid
-                    );
-
-                    // Read the credentials at call time — on_init has set them by now.
-                    let api_key = api_key.lock().unwrap().clone();
-                    let api_secret = api_secret.lock().unwrap().clone();
-                    let livekit_public_url = livekit_public_url.lock().unwrap().clone();
-
-                    let events_send = events_send.clone();
-                    tokio_handle.spawn(async move {
-                        // Generate a LiveKit JWT for this player to join universe room
-                        let token = match AccessToken::with_api_key(&api_key, &api_secret)
-                            .with_identity(&livekit_uuid)
-                            .with_name(&player_name)
-                            .with_grants(VideoGrants {
-                                room_join: true,
-                                room: "universe".to_string(),
-                                can_publish: true,       // publish their own mic
-                                can_subscribe: true,
-                                can_publish_data: true,
-                                ..Default::default()
-                            })
-                            .to_jwt()
-                        {
-                            Ok(t) => t,
-                            Err(e) => {
-                                error!(
-                                    "🔊 DyingstarAudioPlugin: Failed to generate LiveKit token for player {}: {}",
-                                    player_uuid, e
-                                );
-                                return;
-                            }
-                        };
-
-                        // Parse the player UUID as a PlayerId to target the right client
-                        let player_id = match PlayerId::from_str(&player_uuid) {
-                            Ok(id) => id,
-                            Err(_) => {
-                                error!(
-                                    "🔊 DyingstarAudioPlugin: Invalid PlayerId for player_uuid: {}",
-                                    player_uuid
-                                );
-                                return;
-                            }
-                        };
-
-                        // Send the token directly to this player's WebSocket connection only.
-                        let data = json!({
-                            "event_type": "livekit_token",
-                            "livekit_url": livekit_public_url,
-                            "livekit_identity": livekit_uuid,
-                            "token": token,
-                            "room": "universe",
-                        });
-                        match events_send.get_client_response_sender() {
-                            Some(_) => {
-                                if let Err(e) = ds_common::client::send_message(&events_send, player_id, server_events::LIVEKIT_TOKEN, &data).await {
-                                    error!(
-                                        "🔊 DyingstarAudioPlugin: Failed to send livekit_token to player {}: {}",
-                                        player_uuid, e
-                                    );
-                                } else {
-                                    info!(
-                                        "🔊 DyingstarAudioPlugin: ✅ Sent LiveKit token to player {}",
-                                        player_uuid
-                                    );
-                                }
-                            }
-                            None => {
-                                error!("🔊 DyingstarAudioPlugin: No client response sender — cannot send token to player {}", player_uuid);
-                            }
-                        }
-                    });
-
-                    Ok(())
-                },
-            )
+            .on_plugin("dyingstar_audio", "silenced", move |report: serde_json::Value| {
+                for (player_uuid, can_speak) in voices_silenced.learn(&report) {
+                    let config = config.clone();
+                    let events = Arc::clone(&events_silenced);
+                    tasks_silenced.spawn(async move { send_token(&events, &config, &player_uuid, can_speak).await });
+                }
+                Ok(())
+            })
             .await
             .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
-        let manager_enter = self.manager.clone();
+        // And LiveKit told so, again and again: an older token lets its holder speak until it is.
+        let voices_enforced = Arc::clone(&self.voices);
+        let config = self.config.clone();
+        tasks.spawn(async move {
+            let http = reqwest::Client::builder().timeout(ENFORCE_EVERY).build().unwrap_or_default();
+            let mut turn = tokio::time::interval(ENFORCE_EVERY);
+            turn.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                turn.tick().await;
+                for player_uuid in voices_enforced.silenced_online() {
+                    silence(&http, &config, &player_uuid).await;
+                }
+            }
+        });
+
+        let events_enter = Arc::clone(&events);
+        let npcs_enter = Arc::clone(&self.npcs);
         events
             .on_core("gorc_zone_entered", move |event: serde_json::Value| {
-                let player_id   = event["player_id"].as_str().unwrap_or_default();
-                let object_id   = event["object_id"].as_str().unwrap_or_default();
-                let object_type = event["object_type"].as_str().unwrap_or_default();
-                let channel     = event["channel"].as_u64().unwrap_or_default();
-
-                // e.g. only react when a player enters another Player's zone:
-                if object_type == "player" && player_id != object_id {
-                    if npcs_enter.contains(player_id) || npcs_enter.contains(object_id) {
-                        return Ok(());
-                    }
-                    // Own the strings before borrowing event ends
-                    let player_id = player_id.to_string();
-                    let object_id = object_id.to_string();
-
-                    debug!("🔊 DyingstarAudioPlugin - gorc_zone_entered: player_id={} object_id={} object_type={} channel={}", player_id, object_id, object_type, channel);
-
-                    let lk_player = match player_to_livekit_enter.get(&player_id) {
-                        Some(v) => v.clone(),
-                        None => {
-                            warn!("🔊 DyingstarAudioPlugin: gorc_zone_entered: no livekit_uuid for player_id={}", player_id);
-                            return Ok(());
-                        }
-                    };
-                    let lk_object = match player_to_livekit_enter.get(&object_id) {
-                        Some(v) => v.clone(),
-                        None => {
-                            warn!("🔊 DyingstarAudioPlugin: gorc_zone_entered: no livekit_uuid for object_id={}", object_id);
-                            return Ok(());
-                        }
-                    };
-
-                    let m = manager_enter.clone();
-                    let lk_object_sub = lk_object.clone();
-                    let lk_player_sub = lk_player.clone();
-                    runtime_enter.spawn(async move {
-                        if let Err(e) = m.on_zone_enter(&lk_player, &lk_object).await {
-                            error!("🔊 DyingstarAudioPlugin: on_zone_enter failed: {}", e);
-                        }
-                    });
-
-                    let events_send_enter = events_send_enter.clone();
-                    let object_id_enter = object_id.clone();
-                    tokio_handle_enter.spawn(async move {
-                        match events_send_enter.get_client_response_sender() {
-                            Some(_) => {
-                                // Notify player_id about object_id's LiveKit identity.
-                                let data = json!({
-                                    "event_type": "livekit_subscribe",
-                                    "participant_uuid": lk_object_sub,
-                                    "player_id": &player_id,
-                                });
-                                match PlayerId::from_str(&player_id) {
-                                    Ok(pid) => {
-                                        if let Err(e) = ds_common::client::send_message(&events_send_enter, pid, server_events::LIVEKIT_SUBSCRIBE, &data).await {
-                                            error!(
-                                                "🔊 DyingstarAudioPlugin: Failed to send livekit_subscribe to player {}: {}",
-                                                player_id, e
-                                            );
-                                        } else {
-                                            info!(
-                                                "🔊 DyingstarAudioPlugin: ✅ Sent livekit_subscribe to player {} for participant {}",
-                                                player_id, lk_object_sub
-                                            );
-                                        }
-                                    }
-                                    Err(_) => {
-                                        error!("🔊 DyingstarAudioPlugin: Invalid PlayerId for player_id={}", player_id);
-                                    }
-                                }
-                                // Also notify object_id about player_id's LiveKit identity.
-                                let data2 = json!({
-                                    "event_type": "livekit_subscribe",
-                                    "participant_uuid": lk_player_sub,
-                                    "player_id": &object_id_enter,
-                                });
-                                match PlayerId::from_str(&object_id_enter) {
-                                    Ok(oid) => {
-                                        if let Err(e) = ds_common::client::send_message(&events_send_enter, oid, server_events::LIVEKIT_SUBSCRIBE, &data2).await {
-                                            error!(
-                                                "🔊 DyingstarAudioPlugin: Failed to send livekit_subscribe to player {}: {}",
-                                                object_id_enter, e
-                                            );
-                                        } else {
-                                            info!(
-                                                "🔊 DyingstarAudioPlugin: ✅ Sent livekit_subscribe to player {} for participant {}",
-                                                object_id_enter, lk_player_sub
-                                            );
-                                        }
-                                    }
-                                    Err(_) => {
-                                        error!("🔊 DyingstarAudioPlugin: Invalid PlayerId for object_id={}", object_id_enter);
-                                    }
-                                }
-                            }
-                            None => {
-                                error!("🔊 DyingstarAudioPlugin: No client response sender — cannot send livekit_subscribe to players {} / {}", player_id, object_id_enter);
-                            }
-                        };
+                if let Some((listener, speaker)) = voice_pair(&event, &npcs_enter) {
+                    let events = Arc::clone(&events_enter);
+                    tasks.spawn(async move {
+                        let message = subscribe_message(&speaker);
+                        send(&events, &listener, server_events::LIVEKIT_SUBSCRIBE, &message).await;
                     });
                 }
                 Ok(())
@@ -394,164 +363,143 @@ impl SimplePlugin for DyingstarAudioPlugin {
             .await
             .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
-        let manager_exit = self.manager.clone();
-        events
-            .on_core("gorc_zone_exited", move |event: serde_json::Value| {
-                let player_id   = event["player_id"].as_str().unwrap_or_default();
-                let object_id   = event["object_id"].as_str().unwrap_or_default();
-                let object_type = event["object_type"].as_str().unwrap_or_default();
-                let channel     = event["channel"].as_u64().unwrap_or_default();
-                // e.g. only react when a player exits another Player's zone:
-                if object_type == "player" && player_id != object_id {
-                    if npcs_exit.contains(player_id) || npcs_exit.contains(object_id) {
-                        return Ok(());
-                    }
-                    let player_id = player_id.to_string();
-                    let object_id = object_id.to_string();
-
-                    let lk_player = match player_to_livekit_exit.get(&player_id) {
-                        Some(v) => v.clone(),
-                        None => {
-                            warn!("🔊 DyingstarAudioPlugin: gorc_zone_exited: no livekit_uuid for player_id={}", player_id);
-                            return Ok(());
-                        }
-                    };
-                    let lk_object = match player_to_livekit_exit.get(&object_id) {
-                        Some(v) => v.clone(),
-                        None => {
-                            warn!("🔊 DyingstarAudioPlugin: gorc_zone_exited: no livekit_uuid for object_id={}", object_id);
-                            return Ok(());
-                        }
-                    };
-
-                    let m = manager_exit.clone();
-                    let lk_object_sub = lk_object.clone();
-                    let lk_player_sub = lk_player.clone();
-                    runtime_exit.spawn(async move {
-                        if let Err(e) = m.on_zone_exit(&lk_player, &lk_object).await {
-                            error!("🔊 DyingstarAudioPlugin: on_zone_exit failed: {}", e);
-                        }
-                    });
-
-                    let events_send_exit = events_send_exit.clone();
-                    let object_id_exit = object_id.clone();
-                    tokio_handle_exit.spawn(async move {
-                        match events_send_exit.get_client_response_sender() {
-                            Some(_) => {
-                                // Notify player_id to unsubscribe from object_id.
-                                let data = json!({
-                                    "event_type": "livekit_unsubscribe",
-                                    "participant_uuid": lk_object_sub,
-                                    "player_id": &player_id,
-                                });
-                                match PlayerId::from_str(&player_id) {
-                                    Ok(pid) => {
-                                        if let Err(e) = ds_common::client::send_message(&events_send_exit, pid, server_events::LIVEKIT_UNSUBSCRIBE, &data).await {
-                                            error!(
-                                                "🔊 DyingstarAudioPlugin: Failed to send livekit_unsubscribe to player {}: {}",
-                                                player_id, e
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            "🔊 DyingstarAudioPlugin: Invalid player_id {}: {}",
-                                            player_id, e
-                                        );
-                                    }
-                                }
-                                // Also notify object_id to unsubscribe from player_id.
-                                let data2 = json!({
-                                    "event_type": "livekit_unsubscribe",
-                                    "participant_uuid": lk_player_sub,
-                                    "player_id": &object_id_exit,
-                                });
-                                match PlayerId::from_str(&object_id_exit) {
-                                    Ok(oid) => {
-                                        if let Err(e) = ds_common::client::send_message(&events_send_exit, oid, server_events::LIVEKIT_UNSUBSCRIBE, &data2).await {
-                                            error!(
-                                                "🔊 DyingstarAudioPlugin: Failed to send livekit_unsubscribe to player {}: {}",
-                                                object_id_exit, e
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            "🔊 DyingstarAudioPlugin: Invalid object_id {}: {}",
-                                            object_id_exit, e
-                                        );
-                                    }
-                                }
-                            }
-                            None => {
-                                error!("🔊 DyingstarAudioPlugin: No client response sender — cannot send livekit_unsubscribe to players {} / {}", player_id, object_id_exit);
-                            }
-                        };
-                    });
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
-
-
-        let manager_quit = self.manager.clone();
+        let npcs_quit = Arc::clone(&self.npcs);
+        let voices_quit = Arc::clone(&self.voices);
         events
             .on_plugin("gameserverplugin", "player_quit", move |event: serde_json::Value| {
-                let player_uuid = event["item"]["object_uuid"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-
-                if npcs_quit.remove(&player_uuid).is_some() {
-                    return Ok(());
+                if let Some(player_uuid) = event["item"]["object_uuid"].as_str() {
+                    npcs_quit.remove(player_uuid);
+                    voices_quit.online.remove(player_uuid);
                 }
-                if let Some((_, lk_uuid)) = player_to_livekit_quit.remove(&player_uuid) {
-                    info!(
-                        "🔊 DyingstarAudioPlugin: player_quit player_uuid={} livekit_uuid={}",
-                        player_uuid, lk_uuid
-                    );
-                    let m = manager_quit.clone();
-                    runtime_quit.spawn(async move {
-                        m.on_player_leave(&lk_uuid).await;
-                    });
-                } else {
-                    warn!(
-                        "🔊 DyingstarAudioPlugin: player_quit: no livekit_uuid for player_uuid={}",
-                        player_uuid
-                    );
-                }
-
                 Ok(())
             })
             .await
             .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
-        info!("🔧 DyingstarAudioPlugin: ✅ All handlers registered successfully!");
         Ok(())
     }
 
-    async fn on_init(&mut self, context: Arc<dyn ServerContext>) -> Result<(), PluginError> {
+    async fn on_init(&mut self, _context: Arc<dyn ServerContext>) -> Result<(), PluginError> {
         let config = ds_common::config::Config::new("ds_audio");
-        let log_level = config
-            .get_value("log_level")
-            .and_then(|v| v.as_str())
-            .unwrap_or("info");
-
+        let log_level = config.get_value("log_level").and_then(|v| v.as_str()).unwrap_or("info");
         ds_common::logging::init(log_level);
-
-        info!("🔧 DyingstarAudioPlugin: Starting up!");
-
-        info!("🔧 DyingstarAudioPlugin: ✅ Initialization complete!");
+        info!("🔊 DyingstarAudioPlugin: voice at {}", self.config.public_url);
         Ok(())
     }
 
     async fn on_shutdown(&mut self, context: Arc<dyn ServerContext>) -> Result<(), PluginError> {
-        context.log(LogLevel::Info, "🔧 DyingstarAudioPlugin: Shutting down!");
-        info!("🔧 DyingstarAudioPlugin: ✅ Shutdown complete!");
+        context.log(LogLevel::Info, "🔊 DyingstarAudioPlugin: Shutting down!");
         Ok(())
     }
 }
 
 // Create the plugin using the macro
 create_simple_plugin!(DyingstarAudioPlugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use livekit_api::access_token::TokenVerifier;
+
+    const ALICE: &str = "11111111-1111-4111-8111-111111111111";
+    const BOB: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn entered(player: &str, object: &str, object_type: &str, channel: u64) -> serde_json::Value {
+        json!({"player_id": player, "object_id": object, "object_type": object_type, "channel": channel})
+    }
+
+    #[test]
+    fn the_listener_is_told_about_the_speaker() {
+        let pair = voice_pair(&entered(ALICE, BOB, "player", 0), &DashSet::new());
+        assert_eq!(pair, Some((ALICE.to_string(), BOB.to_string())));
+        // The voice plays on the body named by player_id: the speaker's, never the listener's.
+        let message = subscribe_message(BOB);
+        assert_eq!(message["player_id"], BOB);
+        assert_eq!(message["participant_uuid"], BOB);
+    }
+
+    #[test]
+    fn one_channel_only_brings_voice() {
+        for channel in [1, 2] {
+            assert_eq!(voice_pair(&entered(ALICE, BOB, "player", channel), &DashSet::new()), None);
+        }
+    }
+
+    #[test]
+    fn no_voice_for_props_oneself_or_npcs() {
+        let npcs = DashSet::new();
+        assert_eq!(voice_pair(&entered(ALICE, BOB, "crate", 0), &npcs), None);
+        assert_eq!(voice_pair(&entered(ALICE, ALICE, "player", 0), &npcs), None);
+        npcs.insert(BOB.to_string());
+        assert_eq!(voice_pair(&entered(ALICE, BOB, "player", 0), &npcs), None);
+        assert_eq!(voice_pair(&entered(BOB, ALICE, "player", 0), &npcs), None);
+    }
+
+    fn config() -> VoiceConfig {
+        VoiceConfig {
+            public_url: "ws://voice".into(),
+            api_url: "http://livekit:7880/".into(),
+            api_key: "key".into(),
+            api_secret: "a-secret-of-at-least-32-characters".into(),
+        }
+    }
+
+    #[test]
+    fn a_silenced_player_is_told_once_and_when_it_is_over() {
+        let voices = Voices::default();
+        voices.online.insert(ALICE.to_string());
+        let muted = json!({"players": [ALICE, BOB], "silenced": [ALICE]});
+        assert_eq!(voices.learn(&muted), vec![(ALICE.to_string(), false)]);
+        assert!(voices.learn(&muted).is_empty(), "the same at the next beat: nothing new");
+        assert!(!voices.can_speak(ALICE));
+        assert!(voices.can_speak(BOB));
+        assert_eq!(voices.silenced_online(), vec![ALICE.to_string()]);
+        // Another server's players say nothing of ours.
+        assert!(voices.learn(&json!({"players": [BOB], "silenced": []})).is_empty());
+        assert!(!voices.can_speak(ALICE));
+        assert_eq!(voices.learn(&json!({"players": [ALICE], "silenced": []})), vec![(ALICE.to_string(), true)]);
+        assert!(voices.can_speak(ALICE));
+        assert!(voices.learn(&json!("nonsense")).is_empty());
+    }
+
+    #[test]
+    fn a_silenced_player_who_left_comes_back_silenced() {
+        let voices = Voices::default();
+        voices.online.insert(ALICE.to_string());
+        voices.learn(&json!({"players": [ALICE], "silenced": [ALICE]}));
+        voices.online.remove(ALICE);
+        assert!(voices.silenced_online().is_empty(), "nothing asked of LiveKit meanwhile");
+        assert!(!voices.can_speak(ALICE));
+    }
+
+    #[test]
+    fn a_silenced_token_listens_only() {
+        let config = config();
+        let message = config.token_message(ALICE, false).unwrap();
+        assert_eq!(message["can_publish"], false);
+        let verifier = TokenVerifier::with_api_key(&config.api_key, &config.api_secret);
+        let claims = verifier.verify(message["token"].as_str().unwrap()).unwrap();
+        assert!(claims.video.room_join && claims.video.can_subscribe && !claims.video.can_publish);
+        let (url, token, body) = config.silence_request(ALICE).unwrap();
+        assert_eq!(url, "http://livekit:7880/twirp/livekit.RoomService/UpdateParticipant");
+        assert!(verifier.verify(&token).unwrap().video.room_admin);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((&body["identity"], &body["permission"]["can_publish"]), (&json!(ALICE), &json!(false)));
+    }
+
+    #[test]
+    fn the_token_joins_as_the_player_and_hides_its_name() {
+        let config = config();
+        let message = config.token_message(ALICE, true).unwrap();
+        assert_eq!(message["can_publish"], true);
+        assert_eq!(message["livekit_url"], "ws://voice");
+        let claims = TokenVerifier::with_api_key(&config.api_key, &config.api_secret)
+            .verify(message["token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(claims.sub, ALICE);
+        assert_eq!(claims.name, "");
+        assert!(claims.video.room_join);
+        assert_eq!(claims.video.room, ROOM);
+        assert!(claims.video.can_publish_sources.is_empty(), "a named source would refuse the game's microphone");
+    }
+}

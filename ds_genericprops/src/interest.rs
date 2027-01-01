@@ -163,13 +163,16 @@ pub async fn answer(
     world::snapshot_ordered(gorc, uuids, Some(&scope)).await
 }
 
-/// The object `query` asks for: the nearest of its type to the vertical of its point, standing
-/// on that planet itself. Whatever the zones. None when there is none within `within`.
+/// The object `query` asks for: the one it names, or the nearest of its type to the vertical of its
+/// point, standing on that planet itself. Whatever the zones. None when there is none.
 pub async fn locate(
     query: &LocateQuery,
     props: &DashMap<String, GorcObjectId>,
     gorc: &Arc<GorcInstanceManager>,
 ) -> Option<SnapshotItem> {
+    if let Some(uuid) = &query.object_uuid {
+        return world::snapshot_ordered(gorc, vec![uuid.clone()], None).await.pop();
+    }
     let origin = gorc.get_object_position(props.get(&query.point.planet).map(|id| *id)?).await?;
     let (x, y, z) = (query.point.x, query.point.y, query.point.z);
     let length = (x * x + y * y + z * z).sqrt();
@@ -329,6 +332,7 @@ mod tests {
 
         let ask = |planet: &str, y: f64, within: f64| LocateQuery {
             request_id: "q".into(),
+            object_uuid: None,
             object_type: "depot".into(),
             point: InterestPoint { planet: planet.to_string(), x: 6e6, y, z: 0.0 },
             within,
@@ -341,6 +345,24 @@ mod tests {
         let mut centre = ask(&planet, 0.0, 30.0);
         centre.point.x = 0.0;
         assert!(locate(&centre, &w.props, &w.gorc).await.is_none(), "no direction");
+    }
+
+    /// The level designers' sandbox stands in open space, a building on its planet: each told with
+    /// the world it is in. One that is gone is not found.
+    #[tokio::test]
+    async fn a_given_object_is_located_with_its_world() {
+        let w = World::new();
+        let planet = w.add("planet", at(0.0), None).await;
+        let depot = w.add("depot", at(10.0), Some(&planet)).await;
+        let sandbox = w.add("depot", Vec3::new(0.0, -1.5e11, 0.0), None).await;
+        let ask = |uuid: &str| LocateQuery { object_uuid: Some(uuid.to_string()), ..Default::default() };
+        let found = locate(&ask(&sandbox), &w.props, &w.gorc).await.expect("the sandbox");
+        assert_eq!((found.object_uuid, found.world.planet_uuid), (sandbox, None));
+        assert_eq!(found.world.local_position.y, -1.5e11);
+        let found = locate(&ask(&depot), &w.props, &w.gorc).await.expect("the depot");
+        assert_eq!(found.world.planet_uuid, Some(planet));
+        assert!(locate(&ask(&GorcObjectId::new().to_string()), &w.props, &w.gorc).await.is_none(), "gone");
+        assert!(locate(&ask("not a uuid"), &w.props, &w.gorc).await.is_none());
     }
 
     /// Timing only: `cargo test -p dyingstar_generic_props interest_cost -- --ignored --nocapture`.

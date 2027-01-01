@@ -15,7 +15,8 @@
 //!   state (`props/released {uuids}`): forgotten here, sent again when someone comes back;
 //! * `props/fetch {request_id, uuids}` asks for given objects wherever they are in its
 //!   zones (a teleporter's destination), answered by `server/fetch_done {request_id}`.
-//! * `props/locate` asks what stands at a point of a planet, in its zones or not, answered by
+//! * `props/locate` asks what stands at a point of a planet, or where a given object is, in
+//!   its zones or not, answered by
 //!   `server/located`: told, not held (`locate`). Whatever the mode: a server that gets its
 //!   whole zones knows nothing of the others' either.
 //! What a server holds is its `managed_objects`; the zones still say who simulates what.
@@ -206,7 +207,8 @@ pub fn locate(server: &Server, events: &Arc<EventSystem>, mut query: LocateQuery
             Vec::new()
         });
         let data = located(&asked, found.first());
-        info!("[interest] {}: {} at a point of {}: {}", server.server_name, query.object_type, query.point.planet,
+        let what = query.object_uuid.clone().unwrap_or_else(|| format!("{} at a point of {}", query.object_type, query.point.planet));
+        info!("[interest] {}: where is {}: {}", server.server_name, what,
             found.first().map_or("none", |item| item.object_uuid.as_str()));
         let _ = send_ws(&server.websocket_sender, "located", &json!({ "namespace": "server", "event": "located", "data": data }));
     });
@@ -219,6 +221,11 @@ fn located(request_id: &str, found: Option<&SnapshotItem>) -> serde_json::Value 
         "object": found.map(|item| json!({
             "object_uuid": item.object_uuid,
             "object_type": item.object_type,
+            // Where it is, as an InterestPoint: what the server tests against its own zones.
+            "world": {
+                "planet": item.world.planet_uuid.as_deref().unwrap_or_default(),
+                "x": item.world.local_position.x, "y": item.world.local_position.y, "z": item.world.local_position.z,
+            },
             "object_data": serde_json::from_str::<serde_json::Value>(item.object_data.get()).unwrap_or_default(),
         })),
     })
@@ -258,10 +265,12 @@ pub fn parse_fetch(data: &serde_json::Value) -> Option<Request> {
     Some(Request::Fetch { request_id, uuids })
 }
 
-/// Parses `props/locate`'s data: `{request_id, object_type, point: {planet, x, y, z}, within}`.
+/// Parses `props/locate`'s data: `{request_id, object_uuid}`, or
+/// `{request_id, object_type, point: {planet, x, y, z}, within}`.
 pub fn parse_locate(data: &serde_json::Value) -> Option<LocateQuery> {
     let query: LocateQuery = serde_json::from_value(data.clone()).ok()?;
-    (!query.request_id.is_empty()).then_some(query)
+    let asks = query.object_uuid.is_some() || !query.object_type.is_empty();
+    (asks && !query.request_id.is_empty()).then_some(query)
 }
 
 #[cfg(test)]
@@ -304,17 +313,21 @@ mod tests {
         assert_eq!((query.object_type.as_str(), query.within), ("poi_village", 30.0));
         assert_eq!(query.point, InterestPoint { planet: "p".into(), x: 1.0, y: 2.0, z: 3.0 });
         assert!(parse_locate(&json!({"object_type": "t", "point": {"x": 1.0, "y": 2.0, "z": 3.0}, "within": 1.0})).is_none(), "no id");
+        let given = parse_locate(&json!({"request_id": "r", "object_uuid": "u"})).unwrap();
+        assert_eq!(given.object_uuid.as_deref(), Some("u"));
+        assert!(parse_locate(&json!({"request_id": "r"})).is_none(), "asks for nothing");
         assert!(located("r", None)["object"].is_null());
         let item = SnapshotItem {
             object_type: "poi_village".into(),
             object_uuid: "v".into(),
-            world: ds_common::world::ObjectWorld::space_at(ds_common::world::Point3::new(0.0, 0.0, 0.0)),
+            world: ds_common::world::ObjectWorld::space_at(ds_common::world::Point3::new(0.0, -5.0, 0.0)),
             parent_id: None, seat: None, poi_uuid: None, name: None,
             object_data: serde_json::value::to_raw_value(&json!({"spawn_scene": "s.tscn"})).unwrap(),
         };
         let told = located("r", Some(&item));
         assert_eq!(told["request_id"], "r");
         assert_eq!(told["object"]["object_uuid"], "v");
+        assert_eq!(told["object"]["world"], json!({"planet": "", "x": 0.0, "y": -5.0, "z": 0.0}));
         assert_eq!(told["object"]["object_data"]["spawn_scene"], "s.tscn");
     }
 

@@ -15,11 +15,14 @@
 //!   state (`props/released {uuids}`): forgotten here, sent again when someone comes back;
 //! * `props/fetch {request_id, uuids}` asks for given objects wherever they are in its
 //!   zones (a teleporter's destination), answered by `server/fetch_done {request_id}`.
+//! * `props/locate` asks what stands at a point of a planet, in its zones or not, answered by
+//!   `server/located`: told, not held (`locate`). Whatever the mode: a server that gets its
+//!   whole zones knows nothing of the others' either.
 //! What a server holds is its `managed_objects`; the zones still say who simulates what.
 
 use crate::handlers::{initial_objects, send_ws};
 use crate::server::Server;
-use ds_common::events::{InterestItems, InterestPoint, InterestQuery, SnapshotItem};
+use ds_common::events::{InterestItems, InterestPoint, InterestQuery, LocateQuery, SnapshotItem};
 use horizon_event_system::EventSystem;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -126,18 +129,20 @@ fn held(server: &Server) -> Vec<String> {
     uuids
 }
 
-async fn ask(events: &EventSystem, query: &InterestQuery) -> Result<Vec<SnapshotItem>, String> {
+/// Sends `query` (an `InterestQuery`, a `LocateQuery`) to genericprops as `event`, and waits for
+/// the items it answers `request_id` with.
+async fn ask<Q: horizon_event_system::Event>(events: &EventSystem, event: &str, request_id: &str, query: &Q) -> Result<Vec<SnapshotItem>, String> {
     let (tx, rx) = oneshot::channel();
-    pending().lock().unwrap().insert(query.request_id.clone(), tx);
-    if let Err(e) = events.emit_plugin("genericprops", "interest_query", query).await {
-        pending().lock().unwrap().remove(&query.request_id);
-        return Err(format!("emit interest_query failed: {}", e));
+    pending().lock().unwrap().insert(request_id.to_string(), tx);
+    if let Err(e) = events.emit_plugin("genericprops", event, query).await {
+        pending().lock().unwrap().remove(request_id);
+        return Err(format!("emit {} failed: {}", event, e));
     }
     match tokio::time::timeout(ANSWER_TIMEOUT, rx).await {
         Ok(Ok(items)) => Ok(items),
         Ok(Err(_)) => Err("interest answer dropped".to_string()),
         Err(_) => {
-            pending().lock().unwrap().remove(&query.request_id);
+            pending().lock().unwrap().remove(request_id);
             Err(format!("no interest answer after {:?}", ANSWER_TIMEOUT))
         }
     }
@@ -158,7 +163,7 @@ async fn run(server: &Server, events: &EventSystem, request: Request) {
         Request::Fetch { uuids, .. } => query.uuids = uuids.clone(),
     }
     let started = std::time::Instant::now();
-    let items = match ask(events, &query).await {
+    let items = match ask(events, "interest_query", &query.request_id, &query).await {
         Ok(items) => items,
         Err(e) => {
             error!("[interest] {}: {}", server.server_name, e);
@@ -186,6 +191,37 @@ async fn run(server: &Server, events: &EventSystem, request: Request) {
         }
     };
     let _ = send_ws(&server.websocket_sender, event, &json!({ "namespace": "server", "event": event, "data": data }));
+}
+
+/// `props/locate`: asks genericprops and tells the server, `object` null when nothing stands
+/// there. Beside the queue of `submit`: a player waits for it, and it reads a few objects.
+pub fn locate(server: &Server, events: &Arc<EventSystem>, mut query: LocateQuery) {
+    let server = server.clone();
+    let events = Arc::clone(events);
+    crate::plugin_rt().spawn(async move {
+        // The server's own id goes back to it; ours is unique among all the servers'.
+        let asked = std::mem::replace(&mut query.request_id, uuid::Uuid::new_v4().to_string());
+        let found = ask(&events, "locate_query", &query.request_id, &query).await.unwrap_or_else(|e| {
+            error!("[interest] {}: {}", server.server_name, e);
+            Vec::new()
+        });
+        let data = located(&asked, found.first());
+        info!("[interest] {}: {} at a point of {}: {}", server.server_name, query.object_type, query.point.planet,
+            found.first().map_or("none", |item| item.object_uuid.as_str()));
+        let _ = send_ws(&server.websocket_sender, "located", &json!({ "namespace": "server", "event": "located", "data": data }));
+    });
+}
+
+/// `server/located`'s data.
+fn located(request_id: &str, found: Option<&SnapshotItem>) -> serde_json::Value {
+    json!({
+        "request_id": request_id,
+        "object": found.map(|item| json!({
+            "object_uuid": item.object_uuid,
+            "object_type": item.object_type,
+            "object_data": serde_json::from_str::<serde_json::Value>(item.object_data.get()).unwrap_or_default(),
+        })),
+    })
 }
 
 /// A server that publishes points while this Horizon sends it whole zones (`server_interest`
@@ -222,6 +258,12 @@ pub fn parse_fetch(data: &serde_json::Value) -> Option<Request> {
     Some(Request::Fetch { request_id, uuids })
 }
 
+/// Parses `props/locate`'s data: `{request_id, object_type, point: {planet, x, y, z}, within}`.
+pub fn parse_locate(data: &serde_json::Value) -> Option<LocateQuery> {
+    let query: LocateQuery = serde_json::from_value(data.clone()).ok()?;
+    (!query.request_id.is_empty()).then_some(query)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +295,27 @@ mod tests {
         assert!(parse_near(&json!({"points": []})).is_none(), "no seq");
         let fetch = parse_fetch(&json!({"request_id": "r", "uuids": ["a", "b"]})).unwrap();
         assert_eq!(fetch, Request::Fetch { request_id: "r".into(), uuids: vec!["a".into(), "b".into()] });
+    }
+
+    #[test]
+    fn a_locate_parses_and_is_answered_with_the_object_or_null() {
+        let query = parse_locate(&json!({"request_id": "r", "object_type": "poi_village",
+            "point": {"planet": "p", "x": 1.0, "y": 2.0, "z": 3.0}, "within": 30.0})).unwrap();
+        assert_eq!((query.object_type.as_str(), query.within), ("poi_village", 30.0));
+        assert_eq!(query.point, InterestPoint { planet: "p".into(), x: 1.0, y: 2.0, z: 3.0 });
+        assert!(parse_locate(&json!({"object_type": "t", "point": {"x": 1.0, "y": 2.0, "z": 3.0}, "within": 1.0})).is_none(), "no id");
+        assert!(located("r", None)["object"].is_null());
+        let item = SnapshotItem {
+            object_type: "poi_village".into(),
+            object_uuid: "v".into(),
+            world: ds_common::world::ObjectWorld::space_at(ds_common::world::Point3::new(0.0, 0.0, 0.0)),
+            parent_id: None, seat: None, poi_uuid: None, name: None,
+            object_data: serde_json::value::to_raw_value(&json!({"spawn_scene": "s.tscn"})).unwrap(),
+        };
+        let told = located("r", Some(&item));
+        assert_eq!(told["request_id"], "r");
+        assert_eq!(told["object"]["object_uuid"], "v");
+        assert_eq!(told["object"]["object_data"]["spawn_scene"], "s.tscn");
     }
 
     #[tokio::test]

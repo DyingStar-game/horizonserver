@@ -46,7 +46,6 @@ use crate::genericprops::GenericProps;
 use dashmap::DashMap;
 use std::collections::HashMap;
 use ds_common::events::GenericPropsRequest;
-use ds_common::world::ObjectWorld;
 use crate::handlers::world;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -433,41 +432,12 @@ pub fn handle_movement_request_sync(
                             map.insert(player_uuid_str.clone(), now);
                             info!("🚀 Player out of zone detected (emitting, cooldown started): {:?}", move_data.out_of_zone);
 
-                            // The world (space / planet + local position) is what ds_game_server
-                            // matches against each Godot server's zones to pick the destination of
-                            // the transfer. Read from the LIVE instance: the `object_instance` clone
-                            // above predates the in-place patch (a reparent in this packet).
-                            let stored = gorc_instances
-                                .with_object_mut(gorc_id, |instance| instance.get_object::<GenericProps>().map(world::read_own_local_and_parent))
-                                .await
-                                .flatten();
-                            let (own_local, parent_id) = stored.unwrap_or((move_data.position, None));
-                            let object_world = world::resolve_player_world(&gorc_instances, own_local, parent_id).await;
-
-                            let mut prop_properties = HashMap::new();
-                            if let Some(generic_props) = object_instance.get_object_mut::<GenericProps>() {
-                                for properties in generic_props.data.values() {
-                                    match properties {
-                                        Value::Null => warn!("property null"),
-                                        Value::Object(map) => {
-                                            for(key, value) in map.iter() {
-                                                prop_properties.insert(key.to_string(), value.clone());
-                                            }
-                                        },
-                                        _ => warn!("no properties"),
-                                    }
-                                }
-                                prop_properties.insert("_global_position".to_string(), serde_json::to_value(final_position).unwrap_or(Value::Null));
-                                prop_properties.insert(ObjectWorld::KEY.to_string(), serde_json::to_value(&object_world).unwrap_or(Value::Null));
-
-                                debug!("🚀 Player out of zone properties: {:?}", prop_properties);
-                                let item = GenericPropsRequest  {
-                                    object_type: "player".to_string(),
-                                    object_uuid: event["object_uuid"].as_str().unwrap_or_default().to_string(),
-                                    object_data: serde_json::to_value(&prop_properties).unwrap_or(Value::Null),
-                                    broadcast_only: None,
-                                };
-
+                            // The player as it is NOW, for the server that takes it over: read back
+                            // from the LIVE instance (with the world ds_game_server matches against
+                            // each server's zones). The `object_instance` clone above predates this
+                            // packet: a player who walked over a border was one step behind, but one
+                            // who took the teleporter was created back where they had left from.
+                            if let Some(item) = world::full_item(&gorc_instances, &player_uuid_str).await {
                                 // Whatever is parented under the player (the crate in their hands)
                                 // crosses with them: the destination gets the children right after
                                 // the player, the source freezes them instead of losing them.
@@ -482,6 +452,8 @@ pub fn handle_movement_request_sync(
                                         "global_position": final_position,
                                     }),
                                 ).await.unwrap_or_else(|e| error!("🚀 Failed to emit player_out_of_zone: {}", e));
+                            } else {
+                                error!("🚀 Player {} out of zone but not in GORC: not handed over", player_uuid_str);
                             }
                         }
 
@@ -763,5 +735,92 @@ mod movement_cost {
             crate::lod::queue_sticky_owned(id, 0, "player", "move", &update, &["parent_id"], player);
         }
         println!("lod::queue_sticky_owned                  {}", per_call(started.elapsed(), moves));
+    }
+}
+
+#[cfg(test)]
+mod out_of_zone_tests {
+    use super::*;
+    use crate::objectdefinition::ObjectDefinition;
+    use ds_common::world::{ObjectWorld, WorldKind};
+    use horizon_event_system::{GorcInstanceManager, Vec3};
+    use std::time::Duration;
+
+    async fn register(gorc: &Arc<GorcInstanceManager>, ty: &str, data: Value, at: Vec3) -> GorcObjectId {
+        let definition = ObjectDefinition::new(ty.to_string(), json!({"channels": [
+            {"zone": 0, "distance": 100.0, "frequency": 10.0,
+             "properties": ["name", "position", "positions", "rotation", "parent_id"]}
+        ]}));
+        let id = GorcObjectId::new();
+        gorc.register_object_with_uuid(GenericProps::new(definition, data, id.to_string()), at, Some(id)).await;
+        id
+    }
+
+    /// A player at (100, 0, 0) of planet A whose server sends the one packet of a trip (its
+    /// new position, and planet B as parent when `to_other_planet`): what the other game
+    /// servers are handed, then the uuids of the two planets.
+    async fn handed_over(to_other_planet: bool) -> (Value, String, String) {
+        let gorc = Arc::new(GorcInstanceManager::new());
+        let events = Arc::new(EventSystem::with_gorc(gorc.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        events.on_plugin("gameserverplugin", "player_out_of_zone", move |event: Value| {
+            let _ = tx.send(event);
+            Ok(())
+        }).await.unwrap();
+
+        let mut planets = Vec::new();
+        for (name, x) in [("A", 1e9), ("B", 2e9)] {
+            let data = json!({"name": name, "positions": [{"x": x, "y": 0.0, "z": 0.0}]});
+            planets.push(register(&gorc, "planet", data, Vec3::new(x, 0.0, 0.0)).await.to_string());
+        }
+        let player = register(&gorc, "player", json!({
+            "position": {"x": 100.0, "y": 0.0, "z": 0.0}, "rotation": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "parent_id": planets[0],
+        }), Vec3::new(1e9 + 100.0, 0.0, 0.0)).await;
+        gorc.add_player(PlayerId(player.0), Vec3::new(1e9 + 100.0, 0.0, 0.0)).await;
+        let props = Arc::new(DashMap::new());
+        props.insert(player.to_string(), player);
+
+        handle_movement_request_sync(json!({
+            "object_type": "player",
+            "object_uuid": player.to_string(),
+            "object_data": {
+                "player_id": PlayerId(player.0),
+                "position": Vec3::new(0.0, 5000.0, 7.0),
+                "rotation": Vec3::new(0.0, 1.5, 0.0),
+                "out_of_zone": "source-server",
+                "parent_id": to_other_planet.then(|| planets[1].clone()),
+            },
+        }), props, events, tokio::runtime::Handle::current()).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("handed over").unwrap();
+        (event, planets[0].clone(), planets[1].clone())
+    }
+
+    /// The teleporter moves a player to another planet in ONE packet: the destination server
+    /// must create them there. It was sent the state from before that packet, and the player
+    /// came back where they had left from (preprod 2027-01-01).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trip_to_another_planet_hands_over_the_arrival() {
+        let (event, _, planet_b) = handed_over(true).await;
+        let data = &event["item"]["object_data"];
+        assert_eq!(event["server_uuid"], "source-server");
+        assert_eq!(event["item"]["object_type"], "player");
+        assert_eq!(data["parent_id"], json!(planet_b), "under the planet they arrive on");
+        assert_eq!(data["position"]["y"], 5000.0, "where they arrive");
+        assert_eq!(data["rotation"]["y"], 1.5);
+        let world = ObjectWorld::from_object_data(data).expect("_world");
+        assert_eq!(world.world, WorldKind::Planet);
+        assert_eq!(world.planet_uuid, Some(planet_b));
+        assert_eq!(world.local_position.y, 5000.0);
+        assert_eq!(data[ObjectWorld::GLOBAL_POSITION_KEY]["x"], 2e9);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trip_across_the_same_planet_hands_over_the_arrival() {
+        let (event, planet_a, _) = handed_over(false).await;
+        let data = &event["item"]["object_data"];
+        assert_eq!(data["parent_id"], json!(planet_a));
+        assert_eq!((data["position"]["x"].as_f64(), data["position"]["y"].as_f64()), (Some(0.0), Some(5000.0)));
+        assert_eq!(ObjectWorld::from_object_data(data).unwrap().local_position.y, 5000.0);
     }
 }

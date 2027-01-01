@@ -315,7 +315,10 @@ autoscale_dry_run = false
    receives the objects of the released zones it does not already manage, the
    child freezes everything and is released.
 5. **Player transfer at runtime**: Godot reports `out_of_zone: <server_uuid>` in
-   `players/position`; genericprops emits `player_out_of_zone` with `_world`; the
+   `players/position`; genericprops emits `player_out_of_zone` with `_world` and the
+   player as that very packet left it (a teleporter changes the planet and the whole
+   position in one packet; its `parent_id` may be an object only the destination
+   holds, a station); the
    source server freezes the player, the server whose zone contains the world
    spawns it (position clamped inside the bounds when the direct parent is the
    world itself). Whatever is parented under the player (the crate in their

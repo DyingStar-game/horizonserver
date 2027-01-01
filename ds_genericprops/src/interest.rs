@@ -13,7 +13,7 @@ use crate::children;
 use crate::handlers::world::{self, SnapshotScope, MAX_CHAIN_DEPTH};
 use crate::objectdefinition::ObjectDefinition;
 use dashmap::DashMap;
-use ds_common::events::{InterestPoint, InterestQuery, SnapshotItem};
+use ds_common::events::{InterestPoint, InterestQuery, LocateQuery, SnapshotItem};
 use ds_common::zone::is_world_object;
 use horizon_event_system::{GorcInstanceManager, GorcObjectId, Vec3};
 use std::collections::{HashMap, HashSet};
@@ -163,6 +163,40 @@ pub async fn answer(
     world::snapshot_ordered(gorc, uuids, Some(&scope)).await
 }
 
+/// The object `query` asks for: the nearest of its type to the vertical of its point, standing
+/// on that planet itself. Whatever the zones. None when there is none within `within`.
+pub async fn locate(
+    query: &LocateQuery,
+    props: &DashMap<String, GorcObjectId>,
+    gorc: &Arc<GorcInstanceManager>,
+) -> Option<SnapshotItem> {
+    let origin = gorc.get_object_position(props.get(&query.point.planet).map(|id| *id)?).await?;
+    let (x, y, z) = (query.point.x, query.point.y, query.point.z);
+    let length = (x * x + y * y + z * z).sqrt();
+    if !(length > 0.0) {
+        return None;
+    }
+    let up = Vec3::new(x / length, y / length, z / length);
+    let mut best: Option<(f64, String)> = None;
+    for id in gorc.get_objects_by_type(&query.object_type).await {
+        let uuid = id.to_string();
+        if children::parent(&uuid).as_deref() != Some(query.point.planet.as_str()) {
+            continue;
+        }
+        let Some(position) = gorc.get_object_position(id).await else { continue };
+        let at = Vec3::new(position.x - origin.x, position.y - origin.y, position.z - origin.z);
+        let height = at.x * up.x + at.y * up.y + at.z * up.z;
+        if height <= 0.0 {
+            continue; // the other side of the planet
+        }
+        let away = at.distance_squared(Vec3::new(up.x * height, up.y * height, up.z * height)).sqrt();
+        if away <= query.within && best.as_ref().map_or(true, |(nearest, _)| away < *nearest) {
+            best = Some((away, uuid));
+        }
+    }
+    world::snapshot_ordered(gorc, vec![best?.1], None).await.pop()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +309,38 @@ mod tests {
 
         let got = w.ask(near_on(&mine, 0.0, vec![Zone::planet(&mine, "M")], vec![])).await;
         assert_eq!(got, vec![ours.clone()], "not {} (other planet), {} (player), {} (carried)", theirs, player, carried);
+    }
+
+    /// A village is asked for by its longitude and latitude, the height of its ground unknown,
+    /// by a server that does not simulate it.
+    #[tokio::test]
+    async fn a_village_is_located_wherever_it_is_and_whatever_its_height() {
+        let w = World::new();
+        let planet = w.add("planet", at(0.0), None).await;
+        let other = w.add("planet", at(5e7), None).await;
+        let on = |x: f64, y: f64| Vec3::new(1e9 + x, y, 0.0);
+        let village = w.add("depot", on(6_002_000.0, 4.0), Some(&planet)).await;
+        w.add("depot", on(6_002_000.0, 20.0), Some(&planet)).await; // further from the vertical
+        w.add("depot", on(-6_002_000.0, 0.0), Some(&planet)).await; // the antipodes
+        w.add("rock", on(6_002_000.0, 0.0), Some(&planet)).await; // not what is asked for
+        w.add("depot", on(6_002_000.0, 0.0), Some(&other)).await; // another planet's
+        let house = w.add("rock", on(6_002_000.0, 1.0), Some(&planet)).await;
+        w.add("depot", on(6_002_000.0, 1.0), Some(&house)).await; // inside something, not on the ground
+
+        let ask = |planet: &str, y: f64, within: f64| LocateQuery {
+            request_id: "q".into(),
+            object_type: "depot".into(),
+            point: InterestPoint { planet: planet.to_string(), x: 6e6, y, z: 0.0 },
+            within,
+        };
+        let found = locate(&ask(&planet, 0.0, 30.0), &w.props, &w.gorc).await.expect("the village");
+        assert_eq!(found.object_uuid, village);
+        assert!(found.object_data.get().contains("scenename"), "with its properties");
+        assert!(locate(&ask(&planet, 200.0, 30.0), &w.props, &w.gorc).await.is_none(), "200 m beside it");
+        assert!(locate(&ask("no-such-planet", 0.0, 30.0), &w.props, &w.gorc).await.is_none());
+        let mut centre = ask(&planet, 0.0, 30.0);
+        centre.point.x = 0.0;
+        assert!(locate(&centre, &w.props, &w.gorc).await.is_none(), "no direction");
     }
 
     /// Timing only: `cargo test -p dyingstar_generic_props interest_cost -- --ignored --nocapture`.

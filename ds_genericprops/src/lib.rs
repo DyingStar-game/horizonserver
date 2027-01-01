@@ -458,6 +458,37 @@ impl GenericPropsPlugin {
             .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
         }
 
+        // What stands at a point of a planet, whoever simulates it (interest::locate):
+        // ds_game_server emits `genericprops:locate_query` (ds_common::events::LocateQuery) and
+        // awaits `gameserver:interest_items`, with the object or nothing.
+        {
+            let props = Arc::clone(&self.props);
+            let gorc_instances = context.events().get_gorc_instances().unwrap();
+            let tasks_locate = tasks.clone();
+            let locate_events = Arc::clone(&events);
+            events.on_plugin("genericprops", "locate_query", move |event: serde_json::Value| {
+                let query: ds_common::events::LocateQuery = match serde_json::from_value(event) {
+                    Ok(query) => query,
+                    Err(e) => {
+                        error!("plugin genericprops (locate_query): unreadable query: {}", e);
+                        return Ok(());
+                    }
+                };
+                let props = Arc::clone(&props);
+                let gorc_instances = Arc::clone(&gorc_instances);
+                let events = Arc::clone(&locate_events);
+                tasks_locate.spawn(async move {
+                    let items: Vec<_> = interest::locate(&query, &props, &gorc_instances).await.into_iter().collect();
+                    let answer = ds_common::events::InterestItems { request_id: query.request_id, items };
+                    if let Err(e) = events.emit_plugin("gameserver", "interest_items", &answer).await {
+                        error!("plugin genericprops (locate_query): failed to emit interest_items: {}", e);
+                    }
+                });
+                Ok(())
+            }).await
+            .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+        }
+
         // A Godot server creating an object under a STABLE uuid (a mining zone of a chunk, a
         // field's rocks, a building's fixtures...) while it does not hold everything around: one
         // that already exists must not be created again — the persistence service would replace

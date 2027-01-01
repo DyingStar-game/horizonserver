@@ -87,8 +87,24 @@ pub struct InterestPoint {
     pub z: f64,
 }
 
+/// `genericprops:locate_query`: the `object_type` standing at a point of a planet, WHEREVER it
+/// is: no zone test, and the server that asks does not hold what it is told. A teleporter
+/// asks for the village it sends somebody to, which another server may simulate.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LocateQuery {
+    #[serde(default)]
+    pub request_id: String,
+    pub object_type: String,
+    /// On a planet. Only its direction from the centre counts: who asks knows a longitude and
+    /// a latitude, not the height of the ground there.
+    pub point: InterestPoint,
+    /// How far (m) from the vertical of `point` the object may stand.
+    pub within: f64,
+}
+
 /// `gameserver:interest_items`: genericprops' answer to an `InterestQuery`, every root
-/// followed by its descendants, parents before their children.
+/// followed by its descendants, parents before their children. To a `LocateQuery`: the
+/// object found, or nothing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterestItems {
     pub request_id: String,

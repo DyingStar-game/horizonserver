@@ -77,6 +77,8 @@ enum GameServerMessage {
     Released(Vec<String>),
     /// `props/interest` / `props/fetch` (crate::interest).
     Interest(crate::interest::Request),
+    /// `props/locate` (crate::interest::locate).
+    Locate(ds_common::events::LocateQuery),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -1109,6 +1111,7 @@ impl Server {
                         crate::interest::answer_zones(self, &request);
                     }
                 }
+                GameServerMessage::Locate(query) => crate::interest::locate(self, &events_processor, query),
                 GameServerMessage::PropCreate(prop_data) => {
                     // It created it: it holds it.
                     if let Some(uuid) = prop_data["uuid"].as_str() {
@@ -1292,6 +1295,14 @@ impl Server {
                     None => error!("props/{} from {} unreadable: {}", event, self.server_name, value["data"]),
                 }
             }
+            ("props", "locate") => match crate::interest::parse_locate(&value["data"]) {
+                Some(query) => {
+                    if !self.enqueue(tx, GameServerMessage::Locate(query)) {
+                        error!("Failed to send props/locate to processor of {}", self.server_name);
+                    }
+                }
+                None => error!("props/locate from {} unreadable: {}", self.server_name, value["data"]),
+            },
             ("props", "released") => {
                 let uuids: Vec<String> = serde_json::from_value(value["data"].clone()).unwrap_or_default();
                 if !uuids.is_empty() && !self.enqueue(tx, GameServerMessage::Released(uuids)) {

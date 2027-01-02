@@ -69,6 +69,19 @@ village_split = true
 
 [ds_genericprops]
 log_level = "info"
+# Objects read on demand (docs/server-meshing.md, "What Horizon holds"). On: Horizon reads at start the
+# worlds and the large places only (villages, buildings, mines, stations: seen from further than 2 km),
+# and the rest from persistence around the players, as they come near. Its memory follows the players, not
+# the size of the database. Needs a persistence with `get_places`, and Godot servers that announce
+# `interest` (others are refused). Off: everything is read at start and kept.
+load_on_demand = false
+# What lies ahead of somebody moving is read this many seconds of their way in advance (default 10).
+stream_look_ahead_secs = 10
+# Nothing but the large places is read around somebody going faster than this, in m/s (default 600): no
+# read would keep up. What is around comes as soon as they slow down.
+stream_max_speed = 600
+# What nobody needed for this long, and no Godot server holds, leaves memory (default 180).
+stream_unload_after_secs = 180
 # First connection: a new player gets an apartment in a mining village holding at
 # most max_players_per_village players (the buildings may physically hold more).
 # village_free_reserve places (under that cap) are kept ahead of the arrivals: when
@@ -154,6 +167,10 @@ subscribe = [
     "plugin:genericprops:update_object_from_external",
     "plugin:genericprops:delete_object",
     "plugin:bridge_persistence:get_all_items",
+    # Objects read on demand (load_on_demand).
+    "plugin:bridge_persistence:get_types",
+    "plugin:bridge_persistence:get_places",
+    "plugin:bridge_persistence:find_places",
     "plugin:bridge_persistence:player_spawn",
     # Position / rotation / parent of the players (on disconnect, and every
     # player_save_interval_secs), merged by persistence like an update_object.

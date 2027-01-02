@@ -15,7 +15,7 @@ use horizon_event_system::{
     Vec3,
 };
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::time::Duration;
 use tracing::{ info, debug, error, warn };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -28,6 +28,7 @@ pub mod children;
 pub mod frame;
 pub mod memtrim;
 pub mod interest;
+pub mod streaming;
 // Internal imports
 mod handlers;
 use handlers::*;
@@ -40,6 +41,10 @@ use serde_json::{json, Value};
 
 /// Worker threads of the plugin's runtime (see `GenericPropsPlugin::runtime`).
 const TASK_THREADS: usize = 16;
+
+/// How long persistence has to tell whether an object a Godot server creates exists already: it is
+/// created neither twice nor not at all, so waited for.
+const IF_ABSENT_WAIT: Duration = Duration::from_secs(30);
 
 pub struct GenericPropsPlugin {
     name: String,
@@ -291,62 +296,41 @@ impl GenericPropsPlugin {
     ) -> Result<(), PluginError> {
         println!("🎮 GenericPropsPlugin: Registering GORC handler");
 		
-        let queue_objects_create: handlers::create::PendingChildren = Arc::new(RwLock::new(HashMap::new()));
+        let objects = streaming::Objects::new(
+            Arc::clone(&self.definitions),
+            Arc::clone(&self.props),
+            context.events().get_gorc_instances().unwrap(),
+            Arc::clone(&events),
+            tasks.clone(),
+            Arc::clone(&self.live_players),
+            streaming::Config::read(),
+        );
+        objects.listen().await.map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+        if objects.on_demand() {
+            new_player::await_world();
+        }
 
-        // Clone for first handler
-        let update_events1 = events.clone();
-        let handle1 = tasks.clone();
-        let definitions1 = Arc::clone(&self.definitions);
-        let props1 = Arc::clone(&self.props);
-
+        let objects1 = Arc::clone(&objects);
         events.on_plugin("genericprops", "update_object", move |event: serde_json::Value| {
             debug!("plugin genericprops (update): Receive object message {:?}", event);
-            if let Err(e) = update::handle_object_update(
-                                definitions1.clone(),
-                                props1.clone(),
-                                update_events1.clone(),
-                                event.clone(),
-                                handle1.clone(),
-                                false,
-                            )
-                        {
-                            error!("🎮 Failed to handle object update: {}", e);
-                        }
-        Ok(())
+            if let Err(e) = update::handle_object_update(&objects1, event, false) {
+                error!("🎮 Failed to handle object update: {}", e);
+            }
+            Ok(())
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
-        let definitions1a = Arc::clone(&self.definitions);
-        let props1a = Arc::clone(&self.props);
-        let update_events1a = events.clone();
-        let handle1a = tasks.clone();
+        let objects1a = Arc::clone(&objects);
         events.on_plugin("genericprops", "update_object_from_external", move |event: serde_json::Value| {
             debug!("plugin genericprops (update from external): Receive object message {:?}", event);
-            if let Err(e) = update::handle_object_update(
-                                definitions1a.clone(),
-                                props1a.clone(),
-                                update_events1a.clone(),
-                                event.clone(),
-                                handle1a.clone(),
-                                true,
-                            )
-                        {
-                            error!("🎮 Failed to handle object update: {}", e);
-                        }
-        Ok(())
+            if let Err(e) = update::handle_object_update(&objects1a, event, true) {
+                error!("🎮 Failed to handle object update: {}", e);
+            }
+            Ok(())
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
-
-
-        // Clone for second handler
-        let update_events2 = events.clone();
-        let handle2 = tasks.clone();
-        let definitions2 = Arc::clone(&self.definitions);
-        let props2 = Arc::clone(&self.props);
-        let queue_objects_create2 = Arc::clone(&queue_objects_create);
-        let live_players2 = Arc::clone(&self.live_players);
-        
+        let objects2 = Arc::clone(&objects);
         events.on_plugin("genericprops", "create_object", move |event: serde_json::Value| {
             debug!("plugin genericprops (create): Receive object message {:?}", event);
             // A player is created once the placement thread let it through (new players, and
@@ -358,67 +342,38 @@ impl GenericPropsPlugin {
                 new_player::enqueue_returning(&event);
                 return Ok(());
             }
-            if let Err(e) = create::handle_object_create(
-                                definitions2.clone(),
-                                props2.clone(),
-                                update_events2.clone(),
-                                event.clone(),
-                                handle2.clone(),
-                                true,
-                                queue_objects_create2.clone(),
-                                live_players2.clone(),
-                            )
-                        {
-                            error!("🎮 Failed to handle object update: {}", e);
-                        }
-        Ok(())
+            if let Err(e) = create::handle_object_create(&objects2, event, true) {
+                error!("🎮 Failed to handle object update: {}", e);
+            }
+            Ok(())
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
-        let update_events3 = events.clone();
-        let handle3 = tasks.clone();
-        let definitions3 = Arc::clone(&self.definitions);
-        let props3 = Arc::clone(&self.props);
-        let queue_objects_create3 = Arc::clone(&queue_objects_create);
-        let live_players3 = Arc::clone(&self.live_players);
-
+        let objects3 = Arc::clone(&objects);
         events.on_plugin("genericprops", "create_object_from_gameserver", move |event: serde_json::Value| {
             debug!("plugin genericprops (create from gameserver): Receive object message {:?}", event);
-            if let Err(e) = create::handle_object_create(
-                                definitions3.clone(),
-                                props3.clone(),
-                                update_events3.clone(),
-                                event.clone(),
-                                handle3.clone(),
-                                false,
-                                queue_objects_create3.clone(),
-                                live_players3.clone(),
-                            )
-                        {
-                            error!("🎮 Failed to handle object update: {}", e);
-                        }
-        Ok(())
+            if let Err(e) = create::handle_object_create(&objects3, event, false) {
+                error!("🎮 Failed to handle object update: {}", e);
+            }
+            Ok(())
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
-        let delete_events = events.clone();
-        let handle_delete = tasks.clone();
-        let definitions_delete = Arc::clone(&self.definitions);
-        let props_delete = Arc::clone(&self.props);
-
+        let objects_delete = Arc::clone(&objects);
         events.on_plugin("genericprops", "delete_object", move |event: serde_json::Value| {
             debug!("plugin genericprops (delete): Receive object message {:?}", event);
-            if let Err(e) = delete::handle_object_delete(
-                                definitions_delete.clone(),
-                                props_delete.clone(),
-                                delete_events.clone(),
-                                event.clone(),
-                                handle_delete.clone()
-                            )
-                        {
-                            error!("🎮 Failed to handle object delete: {}", e);
-                        }
-        Ok(())
+            if let Err(e) = delete::handle_object_delete(&objects_delete, event) {
+                error!("🎮 Failed to handle object delete: {}", e);
+            }
+            Ok(())
+        }).await
+        .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+
+        // The worlds exist (ds_services): what stands on them can be read from persistence.
+        let objects_load = Arc::clone(&objects);
+        events.on_plugin("genericprops", "load_world", move |_: serde_json::Value| {
+            objects_load.tasks.spawn(Arc::clone(&objects_load).load_world());
+            Ok(())
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
@@ -426,11 +381,7 @@ impl GenericPropsPlugin {
         // emits `genericprops:interest_query` (ds_common::events::InterestQuery) and awaits
         // `gameserver:interest_items {request_id, items}`.
         {
-            let props = Arc::clone(&self.props);
-            let definitions = Arc::clone(&self.definitions);
-            let gorc_instances = context.events().get_gorc_instances().unwrap();
-            let tasks_interest = tasks.clone();
-            let interest_events = Arc::clone(&events);
+            let objects = Arc::clone(&objects);
             events.on_plugin("genericprops", "interest_query", move |event: serde_json::Value| {
                 let query: ds_common::events::InterestQuery = match serde_json::from_value(event) {
                     Ok(query) => query,
@@ -439,17 +390,13 @@ impl GenericPropsPlugin {
                         return Ok(());
                     }
                 };
-                let props = Arc::clone(&props);
-                let definitions = Arc::clone(&definitions);
-                let gorc_instances = Arc::clone(&gorc_instances);
-                let events = Arc::clone(&interest_events);
-                tasks_interest.spawn(async move {
+                let objects = Arc::clone(&objects);
+                objects.tasks.clone().spawn(async move {
                     let started = std::time::Instant::now();
-                    let items = interest::answer(&query, &props, &gorc_instances, &definitions).await;
-                    info!("plugin genericprops (interest_query): {} point(s), {} uuid(s), {} held: {} item(s) in {:?}",
-                        query.points.len(), query.uuids.len(), query.exclude.len(), items.len(), started.elapsed());
-                    let answer = ds_common::events::InterestItems { request_id: query.request_id, items };
-                    if let Err(e) = events.emit_plugin("gameserver", "interest_items", &answer).await {
+                    let answer = interest::answer(&query, &objects).await;
+                    info!("plugin genericprops (interest_query): {} point(s) ({} skipped), {} uuid(s), {} held: {} item(s) in {:?}",
+                        query.points.len(), answer.skipped.len(), query.uuids.len(), query.exclude.len(), answer.items.len(), started.elapsed());
+                    if let Err(e) = objects.events.emit_plugin("gameserver", "interest_items", &answer).await {
                         error!("plugin genericprops (interest_query): failed to emit interest_items: {}", e);
                     }
                 });
@@ -462,10 +409,7 @@ impl GenericPropsPlugin {
         // ds_game_server emits `genericprops:locate_query` (ds_common::events::LocateQuery) and
         // awaits `gameserver:interest_items`, with the object or nothing.
         {
-            let props = Arc::clone(&self.props);
-            let gorc_instances = context.events().get_gorc_instances().unwrap();
-            let tasks_locate = tasks.clone();
-            let locate_events = Arc::clone(&events);
+            let objects = Arc::clone(&objects);
             events.on_plugin("genericprops", "locate_query", move |event: serde_json::Value| {
                 let query: ds_common::events::LocateQuery = match serde_json::from_value(event) {
                     Ok(query) => query,
@@ -474,13 +418,11 @@ impl GenericPropsPlugin {
                         return Ok(());
                     }
                 };
-                let props = Arc::clone(&props);
-                let gorc_instances = Arc::clone(&gorc_instances);
-                let events = Arc::clone(&locate_events);
-                tasks_locate.spawn(async move {
-                    let items: Vec<_> = interest::locate(&query, &props, &gorc_instances).await.into_iter().collect();
-                    let answer = ds_common::events::InterestItems { request_id: query.request_id, items };
-                    if let Err(e) = events.emit_plugin("gameserver", "interest_items", &answer).await {
+                let objects = Arc::clone(&objects);
+                objects.tasks.clone().spawn(async move {
+                    let items: Vec<_> = interest::locate(&query, &objects).await.into_iter().collect();
+                    let answer = ds_common::events::InterestItems { request_id: query.request_id, items, skipped: Vec::new() };
+                    if let Err(e) = objects.events.emit_plugin("gameserver", "interest_items", &answer).await {
                         error!("plugin genericprops (locate_query): failed to emit interest_items: {}", e);
                     }
                 });
@@ -495,43 +437,18 @@ impl GenericPropsPlugin {
         // its row (a mined zone back to `generated: false`, an approved discovery name wiped). So
         // a create the server sends `if_absent` comes here first: a new object goes the plain way
         // (`create_object_from_gameserver`, persisted), an existing one is left untouched and its
-        // current state is sent to the creator instead (`update_prop` to that server only).
+        // current state is sent to the creator instead (`update_prop` to that server only). One
+        // that is not in memory is looked for in persistence (streaming::Objects::create_if_absent).
         {
-            let props = Arc::clone(&self.props);
-            let gorc_instances = context.events().get_gorc_instances().unwrap();
-            let tasks_absent = tasks.clone();
-            let absent_events = Arc::clone(&events);
+            let objects = Arc::clone(&objects);
             events.on_plugin("genericprops", "create_object_if_absent", move |event: serde_json::Value| {
-                let uuid = event["object_uuid"].as_str().unwrap_or_default().to_string();
-                let source = event["_source_server"].as_str().unwrap_or_default().to_string();
-                let exists = props.contains_key(&uuid);
-                let gorc_instances = Arc::clone(&gorc_instances);
-                let events = Arc::clone(&absent_events);
-                tasks_absent.spawn(async move {
-                    if !exists {
-                        if let Err(e) = events.emit_plugin("genericprops", "create_object_from_gameserver", &event).await {
-                            error!("plugin genericprops (create_object_if_absent): failed to create {}: {}", uuid, e);
-                        }
-                        return;
-                    }
-                    let Some(item) = world::full_item(&gorc_instances, &uuid).await else { return };
-                    info!("plugin genericprops (create_object_if_absent): {} {} exists, its state goes back to {}",
-                        item.object_type, uuid, source);
-                    let mut update = serde_json::to_value(&item).unwrap_or_default();
-                    update["_only_server"] = serde_json::Value::String(source);
-                    if let Err(e) = events.emit_plugin("gameserverplugin", "update_prop", &update).await {
-                        error!("plugin genericprops (create_object_if_absent): failed to send {} back: {}", uuid, e);
-                    }
-                });
+                objects.tasks.spawn(Arc::clone(&objects).create_if_absent(event, IF_ABSENT_WAIT));
                 Ok(())
             }).await
             .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
         }
 
-        let props = Arc::clone(&self.props);
-        let gorc_instances = context.events().get_gorc_instances().unwrap();
-        let handle_snapshot = tasks.clone();
-        let snapshot_events = Arc::clone(&events);
+        let objects_snapshot = Arc::clone(&objects);
 
         // Snapshot of every object: its flattened properties as JSON text, its world
         // (space / planet + local position) and the fields a mesh op reads
@@ -562,29 +479,29 @@ impl GenericPropsPlugin {
                 }
                 None => None,
             };
+            let objects = Arc::clone(&objects_snapshot);
             info!("plugin genericprops (get_objects_snapshot): request {} for {} props{}", request_id,
-                only.as_ref().map_or(props.len(), |u| u.len()),
+                only.as_ref().map_or(objects.props.len(), |u| u.len()),
                 scope.as_ref().map_or(String::new(), |s| format!(" in [{}]", ds_common::zone::zones_label(&s.zones))));
 
-            let props = Arc::clone(&props);
-            let gorc_instances = Arc::clone(&gorc_instances);
-            let events = Arc::clone(&snapshot_events);
-
-            handle_snapshot.spawn(async move {
+            objects.tasks.clone().spawn(async move {
                 let started = std::time::Instant::now();
+                if scope.as_ref().is_some_and(|scope| !scope.zones.is_empty()) {
+                    objects.complete_villages().await;
+                }
                 // Keys first: iterating the DashMap holds a shard read lock, and the
                 // loop awaits on GORC — any insert/remove of a prop on that shard
                 // (a create, a player joining) would block its thread until then.
                 let uuids: Vec<String> = match only {
-                    Some(only) => only.into_iter().filter(|uuid| props.contains_key(uuid)).collect(),
-                    None => props.iter().map(|entry| entry.key().clone()).collect(),
+                    Some(only) => only.into_iter().filter(|uuid| objects.props.contains_key(uuid)).collect(),
+                    None => objects.props.iter().map(|entry| entry.key().clone()).collect(),
                 };
-                let items = world::snapshot(&gorc_instances, uuids, scope.as_ref()).await;
+                let items = world::snapshot(&objects.gorc, uuids, scope.as_ref()).await;
 
                 info!("plugin genericprops (get_objects_snapshot): request {} answered with {} items in {:?}",
                     request_id, items.len(), started.elapsed());
                 let answer = ds_common::events::ObjectsSnapshot { request_id, items };
-                if let Err(e) = events.emit_plugin("gameserver", "objects_snapshot", &answer).await {
+                if let Err(e) = objects.events.emit_plugin("gameserver", "objects_snapshot", &answer).await {
                     error!("plugin genericprops (get_objects_snapshot): failed to emit objects_snapshot: {}", e);
                 }
             });
@@ -649,7 +566,9 @@ impl GenericPropsPlugin {
         let handle_player_remove = tasks.clone();
         let events_core = Arc::clone(&events);
         let live_players_remove = Arc::clone(&self.live_players);
+        let objects_player_remove = Arc::clone(&objects);
         events.on_core("player_disconnected", move |event: PlayerDisconnectedEvent| {
+            let objects = Arc::clone(&objects_player_remove);
             let props_player_remove = Arc::clone(&props_player_remove);
             let events_core = Arc::clone(&events_core);
             let live_players_remove = Arc::clone(&live_players_remove);
@@ -701,6 +620,7 @@ impl GenericPropsPlugin {
 
                 gorc_instances.remove_player(event.player_id).await;
                 gorc_instances.unregister_object(gorc_id).await;
+                objects.player_left(&event.player_id.to_string()).await;
                 children::forget(&event.player_id.to_string());
 
                 // TODO create real delete event for servers
@@ -731,175 +651,47 @@ impl GenericPropsPlugin {
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
-        let handle_items_chunk = tasks.clone();
-        let definitions_items_chunk = Arc::clone(&self.definitions);
-        let props_items_chunk = Arc::clone(&self.props);
-        let queue_objects_create_items_chunk = Arc::clone(&queue_objects_create);
-        let live_players_items_chunk = Arc::clone(&self.live_players);
-        let events_items_chunk = Arc::clone(&events);
+        // The world at start, from persistence: every object, or the large places only (`load_on_demand`),
+        // created at once in both cases once all are there for the latter.
+        let objects_items_chunk = Arc::clone(&objects);
         events.on_plugin("genericprops", "items_chunk", move |event: PersistenceItemsChunkPayloadEvent| {
             debug!("plugin genericprops (items_chunk): Receive items chunk message with {} items", event.items.len());
+            if objects_items_chunk.on_demand() {
+                objects_items_chunk.world_chunk(event.items);
+                return Ok(());
+            }
 
             for item in event.items {
                 if matches!(item.object_type.as_str(), "planet" | "player" | "star" | "weather_system") {
                     debug!("plugin genericprops (items_chunk): skipping object_type '{}'", item.object_type);
                     continue;
                 }
-
-                let item_value = match serde_json::to_value(&item) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        error!("plugin genericprops (items_chunk): failed to serialize item: {}", e);
-                        continue;
-                    }
-                };
-
-                if let Err(e) = create::handle_object_create(
-                    definitions_items_chunk.clone(),
-                    props_items_chunk.clone(),
-                    events_items_chunk.clone(),
-                    item_value,
-                    handle_items_chunk.clone(),
-                    true,
-                    queue_objects_create_items_chunk.clone(),
-                    live_players_items_chunk.clone(),
-                ) {
-                    error!("plugin genericprops (items_chunk): failed to create object: {}", e);
-                }
+                let create = Create { request: item, to_godot: true, source_server: None };
+                objects_items_chunk.tasks.spawn(create::create(Arc::clone(&objects_items_chunk), create));
             }
 
             Ok(())
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
-        let handle_items_end = tasks.clone();
-        let events_items_end = Arc::clone(&events);
-        let gorc_instances_items_end = context.events().get_gorc_instances().unwrap();
-        let definitions_items_end = Arc::clone(&self.definitions);
-        let props_items_end = Arc::clone(&self.props);
-        let queue_objects_create_items_end = Arc::clone(&queue_objects_create);
+        let objects_items_end = Arc::clone(&objects);
         events.on_plugin("genericprops", "items_end", move |event: PersistenceItemsEndPayloadEvent| {
             debug!("plugin genericprops (items_end): Receive items end message {:?}", event);
 
-            let events = Arc::clone(&events_items_end);
-            let gorc_instances = Arc::clone(&gorc_instances_items_end);
-            let definitions = Arc::clone(&definitions_items_end);
-            let props = Arc::clone(&props_items_end);
-            let queue_objects_create = Arc::clone(&queue_objects_create_items_end);
-            let handle_for_create = handle_items_end.clone();
-
-            handle_items_end.spawn(async move {
-                // Locate startup_items.json relative to the working directory.
-                let json_paths = ["ds_genericprops/startup_items.json", "startup_items.json"];
-                let raw = json_paths.iter()
-                    .find_map(|p| fs::read_to_string(p).ok());
-
-                let raw = match raw {
-                    Some(r) => r,
-                    None => {
-                        error!("plugin genericprops: startup_items.json not found");
-                        return Ok::<(), PluginError>(());
-                    }
-                };
-
-                let items: Vec<serde_json::Value> = match serde_json::from_str(&raw) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        error!("plugin genericprops: failed to parse startup_items.json: {}", e);
-                        return Ok::<(), PluginError>(());
-                    }
-                };
-
-                // Check if startup items have already been imported by testing the first
-                // item that carries a non-null UUID against the live GORC instance registry.
-                if let Some(first_with_uuid) = items.iter().find(|item| {
-                    item["object_uuid"].as_str().map_or(false, |s| !s.is_empty())
-                }) {
-                    if let Some(uuid_str) = first_with_uuid["object_uuid"].as_str() {
-                        if let Ok(gorc_id) = GorcObjectId::from_str(uuid_str) {
-                            if gorc_instances.get_object_type(gorc_id).await.is_some() {
-                                debug!(
-                                    "plugin genericprops (items_end): startup items already imported (found UUID {}), skipping",
-                                    uuid_str
-                                );
-                                return Ok::<(), PluginError>(());
-                            }
-                        }
-                    }
+            let objects = Arc::clone(&objects_items_end);
+            objects.tasks.clone().spawn(async move {
+                if objects.on_demand() && !objects.create_world(event.total_items).await {
+                    return; // asked for again
                 }
-
-                // Build planet name→uuid map from already-registered GORC objects (planets
-                // loaded from persistence in a previous run will be found here).
-                let mut planet_name_to_uuid: HashMap<String, String> = HashMap::new();
-                for gorc_id in gorc_instances.get_objects_by_type("planet").await {
-                    if let Some(mut instance) = gorc_instances.get_object(gorc_id).await {
-                        if let Some(gp) = instance.get_object_mut::<GenericProps>() {
-                            // The name field lives inside the channel-ordered data map.
-                            let name_opt = gp.data.values()
-                                .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
-                                .next()
-                                .map(str::to_string);
-                            if let Some(name) = name_opt {
-                                planet_name_to_uuid.insert(name, gp.uuid.clone());
-                            }
-                        }
-                    }
+                import_startup_items(&objects).await;
+                if objects.on_demand() {
+                    objects.open_world();
                 }
-
-                // Second pass: resolve parent_id and emit create_object for each item.
-                for mut item in items {
-                    // Generate UUID if null or empty.
-                    if item["object_uuid"].is_null()
-                        || item["object_uuid"].as_str().map_or(true, str::is_empty)
-                    {
-                        item["object_uuid"] =
-                            serde_json::Value::String(uuid::Uuid::new_v4().to_string());
-                    }
-
-                    // Resolve _planet_<name> parent_id.
-                    // parent_id can be null, missing, or empty — skip all those cases.
-                    if let Some(parent_id) = item["object_data"]["parent_id"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                    {
-                        if let Some(planet_name) = parent_id.strip_prefix("_planet_") {
-                            match planet_name_to_uuid.get(planet_name) {
-                                Some(planet_uuid) => {
-                                    item["object_data"]["parent_id"] =
-                                        serde_json::Value::String(planet_uuid.clone());
-                                }
-                                None => {
-                                    warn!(
-                                        "plugin genericprops: could not resolve parent planet '{}' for item {:?}",
-                                        planet_name, item["object_data"]["name"]
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    debug!(
-                        "plugin genericprops (items_end): creating object {:?}",
-                        item["object_uuid"]
-                    );
-                    events.emit_plugin(
-                        "genericprops",
-                        "create_object",
-                        &item,
-                    ).await.unwrap_or_else(|e| {
-                        error!(
-                            "plugin genericprops (items_end): failed to emit create_object event: {}",
-                            e
-                        );
-                    });
-                }
-                Ok(())
             });
-
             Ok(())
         }).await
         .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
-        
+
         // Load of the Godot servers, from ds_game_server every 5 s: where new players go.
         events.on_plugin("genericprops", "servers_load", move |event: serde_json::Value| {
             match serde_json::from_value::<ds_common::mesh_load::PoolLoad>(event) {
@@ -986,6 +778,8 @@ impl GenericPropsPlugin {
             .and_then(|v| v.as_integer())
             .map_or(lod::DEFAULT_WORKERS, |v| v.max(1) as usize);
         lod::start(Arc::clone(&events), Arc::clone(&self.definitions), lod_workers);
+        // What nobody needs leaves memory (crate::streaming).
+        objects.start();
         // Free memory back to the system: glibc keeps it otherwise (see memtrim).
         memtrim::start();
 
@@ -1028,6 +822,112 @@ impl GenericPropsPlugin {
         Ok(())
     }
 	
+}
+
+/// The first start of a universe: creates what startup_items.json places in it, and nothing once its
+/// first item is there.
+async fn import_startup_items(objects: &Arc<streaming::Objects>) {
+    let gorc_instances = &objects.gorc;
+    // Locate startup_items.json relative to the working directory.
+    let json_paths = ["ds_genericprops/startup_items.json", "startup_items.json"];
+    let raw = json_paths.iter()
+        .find_map(|p| fs::read_to_string(p).ok());
+
+    let raw = match raw {
+        Some(r) => r,
+        None => {
+            error!("plugin genericprops: startup_items.json not found");
+            return;
+        }
+    };
+
+    let items: Vec<serde_json::Value> = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            error!("plugin genericprops: failed to parse startup_items.json: {}", e);
+            return;
+        }
+    };
+
+    // Check if startup items have already been imported by testing the first
+    // item that carries a non-null UUID against the live GORC instance registry, and
+    // persistence when it is not there: imported twice, they would wipe what changed since.
+    if let Some(uuid) = items.iter().filter_map(|item| item["object_uuid"].as_str()).find(|uuid| !uuid.is_empty()) {
+        let registered = match GorcObjectId::from_str(uuid) {
+            Ok(gorc_id) => gorc_instances.get_object_type(gorc_id).await.is_some(),
+            Err(_) => false,
+        };
+        if registered || objects.ensure_object(uuid, IF_ABSENT_WAIT).await != streaming::Presence::Nowhere {
+            debug!("plugin genericprops (items_end): startup items already imported (found UUID {}), skipping", uuid);
+            return;
+        }
+    }
+
+    // Build planet name→uuid map from already-registered GORC objects (planets
+    // loaded from persistence in a previous run will be found here).
+    let mut planet_name_to_uuid: HashMap<String, String> = HashMap::new();
+    for gorc_id in gorc_instances.get_objects_by_type("planet").await {
+        if let Some(mut instance) = gorc_instances.get_object(gorc_id).await {
+            if let Some(gp) = instance.get_object_mut::<GenericProps>() {
+                // The name field lives inside the channel-ordered data map.
+                let name_opt = gp.data.values()
+                    .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+                    .next()
+                    .map(str::to_string);
+                if let Some(name) = name_opt {
+                    planet_name_to_uuid.insert(name, gp.uuid.clone());
+                }
+            }
+        }
+    }
+
+    // Second pass: resolve parent_id and emit create_object for each item.
+    for mut item in items {
+        // Generate UUID if null or empty.
+        if item["object_uuid"].is_null()
+            || item["object_uuid"].as_str().map_or(true, str::is_empty)
+        {
+            item["object_uuid"] =
+                serde_json::Value::String(uuid::Uuid::new_v4().to_string());
+        }
+
+        // Resolve _planet_<name> parent_id.
+        // parent_id can be null, missing, or empty — skip all those cases.
+        if let Some(parent_id) = item["object_data"]["parent_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(planet_name) = parent_id.strip_prefix("_planet_") {
+                match planet_name_to_uuid.get(planet_name) {
+                    Some(planet_uuid) => {
+                        item["object_data"]["parent_id"] =
+                            serde_json::Value::String(planet_uuid.clone());
+                    }
+                    None => {
+                        warn!(
+                            "plugin genericprops: could not resolve parent planet '{}' for item {:?}",
+                            planet_name, item["object_data"]["name"]
+                        );
+                    }
+                }
+            }
+        }
+
+        debug!(
+            "plugin genericprops (items_end): creating object {:?}",
+            item["object_uuid"]
+        );
+        objects.events.emit_plugin(
+            "genericprops",
+            "create_object",
+            &item,
+        ).await.unwrap_or_else(|e| {
+            error!(
+                "plugin genericprops (items_end): failed to emit create_object event: {}",
+                e
+            );
+        });
+    }
 }
 
 // Create the plugin using our macro - zero unsafe code!

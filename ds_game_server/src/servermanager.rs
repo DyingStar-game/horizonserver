@@ -207,6 +207,8 @@ struct InFlight {
 }
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(10);
+/// Same for a server that was refused: it may have been updated since (see `refuse`).
+const REFUSED_DELAY: Duration = Duration::from_secs(60);
 /// Ops on disjoint sets of servers run side by side, up to this many. One at a
 /// time, an overloaded server waited behind the splits of another one and kept
 /// filling up (86 players at 30 tps on preprod, 2026-10-04).
@@ -344,6 +346,8 @@ pub struct ServerManager {
     /// which came back as a NEW idle server (another pod) and never took them: its
     /// players stayed connected and unsimulated (minikube, 2026-10-04).
     orphan_zones: Vec<Zone>,
+    /// Servers too old for objects read on demand, tried again less often (`refuse`).
+    refused: HashSet<String>,
     /// Sizing of the pool on kubernetes (see autoscale.rs); `None` when off.
     autoscale: Option<AutoscaleState>,
 }
@@ -369,6 +373,7 @@ impl ServerManager {
             last_discovery: None,
             last_state_log: None,
             orphan_zones: Vec::new(),
+            refused: HashSet::new(),
             autoscale: None,
         }
     }
@@ -877,6 +882,13 @@ impl ServerManager {
 
     async fn on_server_info(&mut self, info: ServerInfo, context: &Arc<dyn ServerContext>) {
         let Some(server) = self.server(&info.uuid) else { return };
+        if crate::interest::on_demand() && server.is_connected() {
+            if !info.interest {
+                self.refuse(server, context);
+                return;
+            }
+            self.refused.remove(&info.uuid);
+        }
         if !server.is_running() {
             // A released or offline server still sends stale numbers for a while.
             return;
@@ -1099,6 +1111,21 @@ impl ServerManager {
         }
     }
 
+    /// The objects are read on demand, around the points the servers publish: one that
+    /// publishes none would run an empty world. Its zones go to another server.
+    fn refuse(&mut self, server: Server, context: &Arc<dyn ServerContext>) {
+        error!(
+            "[mesh] {} ({}) is refused: its serverinfo does not announce `interest`, and with load_on_demand \
+             Horizon only sends what lies near the points a server publishes. Update this Godot server, or put \
+             `interest` back on in the [streaming] section of its server.ini. Tried again in {:?}",
+            server.server_name, server.address, REFUSED_DELAY
+        );
+        self.refused.insert(server.uuid.clone());
+        *server.websocket_sender.lock().unwrap() = None;
+        server.set_state(ServerState::Offline);
+        self.on_server_offline(server.uuid.clone(), context);
+    }
+
     fn on_server_offline(&mut self, uuid: String, context: &Arc<dyn ServerContext>) {
         let Some(server) = self.server(&uuid) else { return };
         self.samples.remove(&uuid);
@@ -1197,7 +1224,8 @@ impl ServerManager {
 
     /// Reconnects an offline server in the background and reports back.
     fn spawn_reconnect(&self, server: Server, context: Arc<dyn ServerContext>, zones: Vec<Zone>) {
-        self.spawn_connect(server, context, zones, RECONNECT_DELAY);
+        let delay = if self.refused.contains(&server.uuid) { REFUSED_DELAY } else { RECONNECT_DELAY };
+        self.spawn_connect(server, context, zones, delay);
     }
 
     /// Connects `server` in the background, first after `initial_delay` then every

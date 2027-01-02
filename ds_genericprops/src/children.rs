@@ -58,6 +58,13 @@ pub fn forget(uuid: &str) {
     children().remove(uuid);
 }
 
+/// `uuid` leaves memory, not the world (crate::streaming): nobody's child meanwhile, and what it holds
+/// that stays in memory is found under it again when it comes back.
+pub fn leave(uuid: &str) {
+    set_parent(uuid, None);
+    children().remove_if(uuid, |_, held| held.is_empty());
+}
+
 /// The parent `child` is recorded under, if any.
 pub fn parent(child: &str) -> Option<String> {
     parent_of().get(child).map(|p| p.clone())
@@ -116,6 +123,21 @@ mod tests {
 
         set_parent(&c, None);
         assert!(children_of(&b).is_empty());
+    }
+
+    #[test]
+    fn what_leaves_memory_finds_what_stayed_when_it_is_back() {
+        let (planet, truck, stays, leaves) = (id(), id(), id(), id());
+        set_parent(&truck, Some(&planet));
+        set_parent(&stays, Some(&truck));
+        set_parent(&leaves, Some(&truck));
+        leave(&leaves);
+        leave(&truck);
+        assert!(children_of(&planet).is_empty());
+        set_parent(&truck, Some(&planet));
+        assert_eq!(descendants_of(&planet, 8), vec![(1, truck.clone()), (2, stays)]);
+        leave(&leaves);
+        assert!(children().get(&leaves).is_none(), "nothing kept for what held nothing");
     }
 
     #[test]

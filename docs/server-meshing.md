@@ -121,17 +121,59 @@ interest says what a server holds of them (`managed_objects`).
 
 | Direction | Message | Data |
 |---|---|---|
-| Godot → Horizon | `props/interest` | `{seq, points: [{planet, x, y, z}]}`: its players, NPCs, players asleep for a hand-over and rolling vehicles; planet-local (`planet` = its uuid), universe coordinates when `planet` is empty. Sent when one moved 25 m or the set changed, at most once a second. |
-| Horizon → Godot | `server/initial_object` …, then `server/interest_ready` | `{seq, sent, mode}`: every root within 1.2 × its type's zone-6 distance of a point that the server does not hold, with its whole subtree, parents first (genericprops `interest_query`, `ds_genericprops/src/interest.rs`). `mode` is `"near"`; `"zones"` when this Horizon sends whole zones (then nothing else changes). |
+| Godot → Horizon | `props/interest` | `{seq, points: [{planet, x, y, z, vx, vy, vz}]}`: its players, NPCs, players asleep for a hand-over and rolling vehicles; planet-local (`planet` = its uuid), universe coordinates when `planet` is empty; with the velocity (m/s) of what carries them, absent when they stand still. Sent when one moved 25 m, changed speed by as much a second or the set changed, at most once a second. |
+| Horizon → Godot | `server/initial_object` …, then `server/interest_ready` | `{seq, sent, mode, skipped: [index, …]}`: every root within 1.2 × its type's zone-6 distance of a point that the server does not hold, with its whole subtree, parents first (genericprops `interest_query`, `ds_genericprops/src/interest.rs`). `mode` is `"near"`; `"zones"` when this Horizon sends whole zones (then nothing else changes). `skipped`: the points whose surroundings are not known (no answer in time, or not read, see below): the server must not take them for empty, and publishes them again a second later. |
 | Godot → Horizon | `props/released` | `[uuid, …]`: sleeping roots and their subtrees the server let go of after `release_delay_s` far from every point (1.5 ×), their last state sent first. Removed from `managed_objects`; sent again when a point comes near. |
 | Godot → Horizon | `props/fetch` / Horizon → Godot `server/fetch_done` | `{request_id, uuids}`: given objects (with their root's subtree) wherever they are in the zones — a teleporter's destination. |
 | Godot → Horizon | `props/locate` / Horizon → Godot `server/located` | `{request_id, object_type, point: {planet, x, y, z}, within}` or `{request_id, object_uuid}` / `{request_id, object}`: the object of that type standing within `within` metres of the vertical of the point, or the given one, in the server's zones or not; `object` is `{object_uuid, object_type, world: {planet, x, y, z}, object_data}`, or null. Told, not held: nothing is added to `managed_objects`. Answered with `server_interest` off too. A teleporter asks for the village it sends somebody to, the trip to the level designers' sandbox for the places at both ends. |
-| Godot → Horizon | `props/create_if_absent` | A create under a stable uuid: genericprops `create_object_if_absent` creates it only if it does not exist (the persistence service would replace the row), and otherwise sends its state to the creator alone (`update_prop` with `_only_server`). |
+| Godot → Horizon | `props/create_if_absent` | A create under a stable uuid: genericprops `create_object_if_absent` creates it only if it does not exist (the persistence service would replace the row), and otherwise sends its state to the creator alone (`update_prop` with `_only_server`). What the creator says of it meanwhile waits in Horizon (`ds_game_server/src/inbox.rs`): changes and deletes follow the create. When it existed, the changes are dropped, and those of the next 250 ms with them: they describe the copy the creator made before it got the state. |
 
 Under interest management, a whole-zone load (start, split, merge, adopt) sends only the
 world objects, the players and the whole subtree of what they stand in or ride; a freeze
 goes only to what the server holds; `update_prop` reaches only the servers holding the
 object. Cost of a query (`interest_cost`, release build): ~45 ms over 50 000 objects.
+
+## What Horizon holds: objects read on demand (`ds_genericprops/src/streaming/`)
+
+With `load_on_demand = true` (`[ds_genericprops]`) Horizon no longer reads every object of
+persistence at start: its memory follows what surrounds the players, not the size of the database.
+
+| | Read | Leaves memory |
+|---|---|---|
+| Planets, moons, star | at start, from resourcesdynamic | never |
+| Large places: types seen from further than 2 048 m (zone-6 distance: villages, buildings, mines, caves, stations, cities, lifts) | at start, by type (`get_types`); nobody joins before | never |
+| Everything else on the ground or in space | by cells of 2 048 m around the points of the Godot servers, and along the next 10 s of their way | once no point needed it for 3 min and no Godot server holds any of it |
+| What another object holds | with the outermost object it is in; of a large place, before a server is sent it | with it |
+| What a player carries | when they join | when they leave |
+
+* There is no list of types: the zone-6 distance of each `_def.json` decides.
+* An object is filed by its **place**, a text written the same way here and by persistence
+  (`services/persistence/src/db/places.rs`): `<planet uuid>:<x>:<y>:<z>` (cell, in the planet's own
+  frame), `space:<x>:<y>:<z>` (no parent, or a star) or `in:<parent uuid>`.
+* A query is answered once what surrounds its points is in memory. After 2 s (8 s for a `fetch`), for a
+  point faster than `stream_max_speed`, or while the large places are not read yet, the point is
+  `skipped`.
+* Nothing is saved when objects leave: persistence gets every change as it happens. A change to an
+  object that is not in memory is sent there too, and applied here when the object is read; moved by a
+  service to a place already read, the object is fetched.
+* `create_object_if_absent` asks persistence before creating: a mining zone already dug is not replaced.
+* Every Godot server is under interest management in this mode; one that does not announce `interest` is
+  refused, and tried again every minute.
+
+Asked of persistence through ds_bridge (events of `bridge_persistence`), answered as events of
+`genericprops`. Every request is asked again when nothing comes, or when `ready` is false
+(persistence has not filed all its rows by place yet: once, after the update that brings places):
+
+| Request | Answer |
+|---|---|
+| `get_types {types}` | `items_chunk {items, chunk_index}` …, `items_end {total_chunks, total_items}` |
+| `get_places {request_id, places}` | `places_chunk {request_id, items, chunk_index}` …, `places_end {request_id, ready, total_items}`: what is at these places with all it holds, holders first |
+| `find_places {request_id, uuids}` | `places_found {request_id, ready, found: [{uuid, root, place}]}`: the outermost object each is in and where that one is; those that do not exist are left out |
+
+`[streaming] state {…}` is logged every 5 s: places and objects in memory, reads and their duration,
+objects unloaded, and `late`: objects read when a moving point was already near enough to need them,
+which must stay at 0. Cost (`streaming_cost`, release build): 10 000 objects of one cell in memory in
+0.8 s and out of it in 1.2 s, while 5 000 others move.
 
 ## Horizon → genericprops `servers_load`
 
@@ -256,6 +298,7 @@ split_ready_tps = 58           # ready = serverinfo tps >= this and chunks_loadi
 placement_capacity = 75        # players a server takes from the placement (default: N of players:N)
 placement_min_tps = 45         # under this tps a server takes no new player
 server_interest = false        # true: servers announcing `interest` get what lies near their players only
+                               # (always so with load_on_demand of [ds_genericprops])
 # Pool autoscaling, servers_mode = "production" or GAME_SERVER_AUTOSCALE=1 / dry-run
 autoscale_deployment = "godotserver"
 autoscale_pod_selector = "app.kubernetes.io/name=godotserver"

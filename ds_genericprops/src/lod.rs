@@ -66,7 +66,7 @@
 //! frame carries the object's [`epoch`], bumped when a sticky key (`parent_id`) is
 //! declared, so the client never applies a transform under the wrong parent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -523,13 +523,21 @@ pub fn queue(
     queue_sticky(gorc_id, channel, object_type, event_name, data, &[]);
 }
 
-/// Drop every stream of `gorc_id`. Call when the object is (re)registered: a
-/// player reconnecting within [`IDLE_RETENTION`] gets the same id, and the
+/// Drop every stream of `gorc_id`. Call when a player is (re)registered: one
+/// reconnecting within [`IDLE_RETENTION`] gets the same id, and the
 /// stream of its previous session would otherwise carry over its sticky values
-/// (the old `parent_id`) and its per-recipient versions into the new one.
+/// (the old `parent_id`) and its per-recipient versions into the new one. Call when an
+/// object is deleted, for the one created again under its uuid. Reads every stream.
 pub fn forget_object(gorc_id: GorcObjectId) {
-    streams().retain(|(id, _, _), _| *id != gorc_id);
-    epochs().remove(&gorc_id);
+    forget_objects(&HashSet::from([gorc_id]));
+}
+
+/// [`forget_object`] of several, in one pass over the streams.
+pub fn forget_objects(gorc_ids: &HashSet<GorcObjectId>) {
+    streams().retain(|(id, _, _), _| !gorc_ids.contains(id));
+    for gorc_id in gorc_ids {
+        epochs().remove(gorc_id);
+    }
 }
 
 /// [`queue`], with `sticky_keys` naming the keys of `data` that are sent on

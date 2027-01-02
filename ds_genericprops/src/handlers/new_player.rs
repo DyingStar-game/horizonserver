@@ -1,5 +1,6 @@
 use ds_protocol::messages::server_events;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -412,7 +413,7 @@ fn player_id(player_uuid: &str) -> Option<PlayerId> {
 }
 
 /// Whether the player's connection is still open (true when it cannot be told).
-async fn player_connected(events: &EventSystem, player_uuid: &str) -> bool {
+pub async fn player_connected(events: &EventSystem, player_uuid: &str) -> bool {
     match (events.get_client_response_sender(), player_id(player_uuid)) {
         (Some(sender), Some(player_id)) => sender.is_connection_active(player_id).await,
         _ => true,
@@ -1297,6 +1298,21 @@ pub fn habs_arrived() {
     }
 }
 
+/// The villages are not in memory yet (crate::streaming): nobody is placed meanwhile, not even at the
+/// origin for want of a village, nor told they have no apartment.
+static WORLD_AWAITED: AtomicBool = AtomicBool::new(false);
+
+/// Horizon starts without the villages: the arrivals wait for `world_read`.
+pub fn await_world() {
+    WORLD_AWAITED.store(true, Ordering::SeqCst);
+}
+
+/// The villages are in memory: the players waiting for them look again.
+pub fn world_read() {
+    WORLD_AWAITED.store(false, Ordering::SeqCst);
+    load_updated();
+}
+
 /// A new `servers_load`: the players waiting for their server look again.
 pub fn load_updated() {
     if let Some(tx) = PLACEMENT.get() {
@@ -1374,6 +1390,13 @@ async fn place_waiting(
         waiting.clear();
         return;
     };
+    if WORLD_AWAITED.load(Ordering::SeqCst) {
+        for arrival in waiting.iter_mut() {
+            arrival.queue(Wait::Prespawn, || "the villages are not read from persistence yet".to_string());
+        }
+        tell_places(events, waiting).await;
+        return;
+    }
     let config = village_config();
     throttle.limit = config.admit_per_server;
     throttle.prune(Instant::now());
@@ -1576,8 +1599,12 @@ async fn place_waiting(
         spawn_player(events, &arrival, position, &building_uuid, true).await;
     }
 
-    // Everyone still waiting, first arrived first: told where they stand.
     waiting.extend(queued);
+    tell_places(events, waiting).await;
+}
+
+/// Everyone still waiting, first arrived first: told where they stand.
+async fn tell_places(events: &EventSystem, waiting: &mut VecDeque<Arrival>) {
     waiting.make_contiguous().sort_by_key(|a| a.since);
     let now = Instant::now();
     for (index, arrival) in waiting.iter_mut().enumerate() {

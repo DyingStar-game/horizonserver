@@ -330,13 +330,14 @@ impl SimplePlugin for DyingstarServicesPlugin {
                                                         }
                                                     }
                                                 }
-                                                // Send event for load persistence
+                                                // The worlds exist: genericprops reads what stands on them from
+                                                // persistence (ds_genericprops/src/streaming, load_world).
                                                 if let Err(e) = context_clone.events().emit_plugin(
-                                                    "bridge_persistence",
-                                                    "get_all_items",
+                                                    "genericprops",
+                                                    "load_world",
                                                     &serde_json::json!({}),
                                                 ).await {
-                                                    error!("Failed to emit get_all_items event: {}", e);
+                                                    error!("Failed to emit load_world event: {}", e);
                                                 }
                                             });                                            
                                         }

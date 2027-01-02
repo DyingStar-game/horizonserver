@@ -385,7 +385,7 @@ async fn run_service_connection(
                                     break;
                                 }
                                 Some(Ok(Message::Text(text))) => {
-                                    info!(service = %name, "← received message from service ({} bytes)", text.len());
+                                    debug!(service = %name, "← received message from service ({} bytes)", text.len());
                                     handle_incoming(&name, text.as_str(), &events).await;
                                 }
                                 Some(Ok(Message::Close(_))) => {
@@ -495,13 +495,19 @@ async fn handle_incoming(service_name: &str, text: &str, events: &Arc<EventSyste
         }
     };
 
-    info!(
-        service = %service_name,
-        event_type = %envelope.event_type,
-        namespace = ?envelope.namespace,
-        event = %envelope.name,
-        "← re-emitting event from service into Horizon"
-    );
+    // What genericprops reads around the players (load_on_demand): several a second, and it logs
+    // them itself.
+    let quiet = matches!(envelope.name.as_str(), "places_chunk" | "places_end" | "places_found");
+    if !quiet {
+        info!(
+            service = %service_name,
+            event_type = %envelope.event_type,
+            namespace = ?envelope.namespace,
+            event = %envelope.name,
+            bytes = text.len(),
+            "← re-emitting event from service into Horizon"
+        );
+    }
 
     if envelope.namespace.as_deref() == Some("genericprops")
         && (envelope.name == "items_chunk" || envelope.name == "items_end")
@@ -538,7 +544,7 @@ async fn handle_incoming(service_name: &str, text: &str, events: &Arc<EventSyste
             "failed to re-emit incoming event: {}",
             e
         );
-    } else {
+    } else if !quiet {
         info!(
             service = %service_name,
             event = %envelope.name,

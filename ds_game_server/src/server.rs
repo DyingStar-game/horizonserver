@@ -25,7 +25,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 use websocket::message::OwnedMessage;
 use websocket::receiver::Reader;
@@ -42,7 +42,7 @@ const PREWARM_REPEAT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// One player's entry of a `players/position` message.
 #[derive(Debug, Clone, PartialEq)]
-struct PlayerPosition {
+pub(crate) struct PlayerPosition {
     player_id: PlayerId,
     position: (f64, f64, f64),
     rotation: (f64, f64, f64),
@@ -57,7 +57,7 @@ struct PlayerPosition {
 }
 
 #[derive(Debug)]
-enum GameServerMessage {
+pub(crate) enum GameServerMessage {
     PlayerPositions(Vec<PlayerPosition>),
     PropPosition(serde_json::Value),
     PropCreate(serde_json::Value),
@@ -127,6 +127,8 @@ pub struct Server {
     /// Grows when the processor cannot keep up, e.g. the burst a Godot server
     /// flushes after a long frame.
     pub pending: Arc<AtomicUsize>,
+    /// Where its current socket waits for what becomes of the objects it asks for (crate::inbox).
+    pub answers: Arc<Mutex<Option<UnboundedSender<crate::inbox::Answer>>>>,
     /// Its requests of objects near what it simulates (crate::interest).
     pub interest: crate::interest::SharedState,
     /// `server_registered` was emitted and `server_unregistered` not yet: the two go in
@@ -246,6 +248,7 @@ impl Server {
             transferring_players: Arc::new(Mutex::new(HashSet::new())),
             connection_generation: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(AtomicUsize::new(0)),
+            answers: Arc::new(Mutex::new(None)),
             player_parents: Arc::new(Mutex::new(HashMap::new())),
             prewarm_sent: Arc::new(Mutex::new(HashMap::new())),
             last_info: Arc::new(Mutex::new(None)),
@@ -289,9 +292,11 @@ impl Server {
     }
 
     /// Sent only what lies near what it simulates (crate::interest): it announced it, and
-    /// `server_interest` is on. Otherwise it gets its whole zones.
+    /// `server_interest` is on. Otherwise it gets its whole zones. Always so when the objects
+    /// are read on demand, from its connection on: nobody has its whole zones to send.
     pub fn interest_mode(&self) -> bool {
-        crate::interest::enabled() && self.last_info.lock().unwrap().as_ref().map_or(false, |(info, _)| info.interest)
+        crate::interest::on_demand()
+            || crate::interest::enabled() && self.last_info.lock().unwrap().as_ref().map_or(false, |(info, _)| info.interest)
     }
 
     /// Connects the websocket. Writes INTO the shared Arcs so the handler closures
@@ -646,6 +651,16 @@ impl Server {
                 Ok(())
             }).await?;
         }
+
+        // --- gameserverplugin:created_if_absent: what became of an object one of them asked for.
+        on_each_plugin(&events, "gameserverplugin", "created_if_absent", |server: &Server, event: &serde_json::Value| {
+            if let (true, Some(uuid), Some(answers)) =
+                (event["server"] == *server.uuid, event["object_uuid"].as_str(), server.answers.lock().unwrap().as_ref())
+            {
+                let _ = answers.send((uuid.to_string(), event["created"] == true)); // closed: it left
+            }
+            Ok(())
+        }).await?;
 
         // --- plugingameserver:new_player: a player just spawned in Horizon.
         {
@@ -1031,19 +1046,28 @@ impl Server {
             .await
             .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
 
+        // --- gameserver:held_query: genericprops asks what the servers hold.
+        let held_events = Arc::clone(&events);
+        events
+            .on_plugin("gameserver", "held_query", move |query: ds_common::events::HeldQuery| {
+                crate::interest::answer_held(&held_events, &live_servers().read().unwrap(), query);
+                Ok(())
+            })
+            .await
+            .map_err(|e| PluginError::ExecutionError(e.to_string()))?;
+
         Ok(())
     }
 
     async fn received_queue_processing(
         &self,
-        mut rx: UnboundedReceiver<GameServerMessage>,
+        mut inbox: crate::inbox::Inbox,
         events_processor: Arc<EventSystem>,
     ) {
         info!("🔧 DsGameServerPlugin: Async processor task started for {}", self.server_name);
         let mut message_count = 0u64;
 
-        while let Some(msg) = rx.recv().await {
-            self.pending.fetch_sub(1, Ordering::Relaxed);
+        while let Some(msg) = inbox.next().await {
             message_count += 1;
             if message_count % 100 == 0 {
                 debug!("Async processor: processed {} messages", message_count);
@@ -1373,11 +1397,14 @@ impl Server {
     pub fn receive_messages(&self, context: Arc<dyn ServerContext>, manager_tx: mpsc::Sender<ManagerMessage>) {
         debug!("🔧 DsGameServerPlugin: Setting up WebSocket receiver and processing tasks for {}", self.server_name);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<GameServerMessage>();
+        let (answers_tx, answers) = tokio::sync::mpsc::unbounded_channel();
+        *self.answers.lock().unwrap() = Some(answers_tx);
+        let inbox = crate::inbox::Inbox::new(rx, answers, Arc::clone(&self.pending), Arc::clone(&self.managed_objects));
 
         let events = context.events();
         let server = self.clone();
         crate::plugin_rt().spawn(async move {
-            server.received_queue_processing(rx, events).await;
+            server.received_queue_processing(inbox, events).await;
         });
 
         let server = self.clone();

@@ -61,6 +61,9 @@ pub struct ObjectsSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct InterestQuery {
     pub request_id: String,
+    /// The Godot server that asks: what surrounds its last points stays in Horizon's memory.
+    #[serde(default)]
+    pub server: String,
     /// Where the server needs the surroundings of.
     #[serde(default)]
     pub points: Vec<InterestPoint>,
@@ -78,6 +81,9 @@ pub struct InterestQuery {
 /// One point of an `InterestQuery`: planet-local on `planet` (the frame Godot simulates
 /// it in, and the one Horizon places that planet's objects in), universe coordinates when
 /// `planet` is empty (open space).
+///
+/// With the velocity of what is there (m/s, same frame; absent when it stands still): what lies on
+/// its way is read from persistence before it gets there (genericprops' `load_on_demand`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct InterestPoint {
     #[serde(default)]
@@ -85,6 +91,12 @@ pub struct InterestPoint {
     pub x: f64,
     pub y: f64,
     pub z: f64,
+    #[serde(default)]
+    pub vx: f64,
+    #[serde(default)]
+    pub vy: f64,
+    #[serde(default)]
+    pub vz: f64,
 }
 
 /// `genericprops:locate_query`: one object WHEREVER it is: no zone test, and the server that asks
@@ -112,10 +124,32 @@ pub struct LocateQuery {
 /// `gameserver:interest_items`: genericprops' answer to an `InterestQuery`, every root
 /// followed by its descendants, parents before their children. To a `LocateQuery`: the
 /// object found, or nothing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct InterestItems {
     pub request_id: String,
     pub items: Vec<SnapshotItem>,
+    /// The points, by index, whose surroundings Horizon could not read: nothing in `items` is there
+    /// for them, and the server must not take them for empty. It asks again.
+    #[serde(default)]
+    pub skipped: Vec<usize>,
+}
+
+/// `gameserver:held_query`: which of these objects does a Godot server hold? genericprops asks
+/// before it lets go of them, and ds_game_server answers with a `HeldAnswer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeldQuery {
+    pub request_id: String,
+    pub uuids: Vec<String>,
+}
+
+/// `genericprops:held_answer`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HeldAnswer {
+    pub request_id: String,
+    /// Those of the query that a server holds.
+    pub uuids: Vec<String>,
+    /// The servers at work (the `server` of their `InterestQuery`).
+    pub servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +166,15 @@ mod tests {
     use crate::world::Point3;
     use serde_json::value::to_raw_value;
     use serde_json::json;
+
+    /// A server of before the velocities publishes none.
+    #[test]
+    fn a_point_without_velocity_stands_still() {
+        let point: InterestPoint = serde_json::from_value(json!({"planet": "p", "x": 1.0, "y": 2.0, "z": 3.0})).unwrap();
+        assert_eq!((point.vx, point.vy, point.vz), (0.0, 0.0, 0.0));
+        let point: InterestPoint = serde_json::from_value(json!({"x": 1.0, "y": 2.0, "z": 3.0, "vx": 30.5, "vy": 0.0, "vz": -2.0})).unwrap();
+        assert_eq!((point.planet.as_str(), point.vx, point.vz), ("", 30.5, -2.0));
+    }
 
     #[test]
     fn a_snapshot_keeps_the_properties_as_they_were_written() {

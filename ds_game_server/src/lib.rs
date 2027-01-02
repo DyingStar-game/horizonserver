@@ -1,4 +1,5 @@
 mod autoscale;
+mod inbox;
 mod interest;
 mod k8s;
 mod mesh;
